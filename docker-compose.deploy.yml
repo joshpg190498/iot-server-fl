@@ -36,6 +36,9 @@ services:
     # el modelo final en Postgres (iot-server-infra) y lo copia a ./artifacts,
     # que es la carpeta que sirve docker-compose.artifacts.yml a las Pi.
     environment:
+      # dev: nodes train on partitions of a public dataset (experiments)
+      # prod: nodes train on their own data ($MODELS_DIR/<model>/data/*.npz)
+      FEDSBC_ENV: ${FEDSBC_ENV:-dev}
       ARTIFACTS_DIR: /app/artifacts
       POSTGRES_HOST: host.docker.internal
       POSTGRES_PORT: "5432"

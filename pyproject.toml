@@ -38,6 +38,8 @@ batch-size = 32
 learning-rate = 0.01
 round-timeout-seconds = 3600
 min-train-nodes = 2
+num-partitions = 0           # 0 = one data partition per connected node (assigned by the server)
+data-source = ""             # "" = decided by FEDSBC_ENV on the server (dev: partition, prod: local)
 strategy = "fedavg"          # 'fedavg' | 'telemetry_weighted' (via registry)
 gamma = 0.0                  # exponente de ponderación por salud (0 => FedAvg)
 dataset = "fashion_mnist"    # bring-up de M0 (CIFAR-10 llega en la campaña)

@@ -9,6 +9,7 @@ entrenamiento de cada nodo con sus métricas de hardware.
 
 from __future__ import annotations
 
+import os
 import time
 
 # --- Imports defensivos (la organización de módulos varió entre versiones) ---
@@ -24,7 +25,14 @@ except ImportError:  # pragma: no cover
 
 from fl_edge.preflight import check_cpu
 from fl_edge.records import arrayrecord_to_ndarrays, ndarrays_to_arrayrecord
-from fl_edge.task import build_model, get_weights, load_partition, set_weights, train_local
+from fl_edge.task import (
+    build_model,
+    get_weights,
+    load_local_data,
+    load_partition,
+    set_weights,
+    train_local,
+)
 
 # Falla claro si el CPU no cumple requisitos (p.ej. sin AVX en x86).
 check_cpu()
@@ -34,9 +42,21 @@ app = ClientApp()
 
 @app.train()
 def train(msg: Message, context: Context) -> Message:
-    # Config del nodo (la asigna el motor de simulación o el despliegue real)
-    partition_id = int(context.node_config["partition-id"])
-    num_partitions = int(context.node_config["num-partitions"])
+    # Data source, decided by the server (FEDSBC_ENV, see server_app):
+    #   "partition": slice of a public dataset (experiments). The partition comes
+    #                in the message (fl_edge.partitions); the node config is only
+    #                a fallback for the simulation engine.
+    #   "local":     the device's own data in $MODELS_DIR/<model>/data/*.npz
+    train_cfg = msg.content["config"]
+    data_source = str(train_cfg.get("data-source", "partition"))
+    model_name = str(train_cfg.get("model-name", "fashion-cnn"))
+    if data_source == "partition":
+        if "partition-id" in train_cfg:
+            partition_id = int(train_cfg["partition-id"])
+            num_partitions = int(train_cfg["num-partitions"])
+        else:
+            partition_id = int(context.node_config["partition-id"])
+            num_partitions = int(context.node_config["num-partitions"])
     # Identidad del SBC en la plataforma (ID_DEVICE). Permite al servidor cruzar la
     # ventana de entrenamiento con la telemetría. Vacío = nodo sin telemetría (neutral).
     device_id = str(context.node_config.get("device-id", ""))
@@ -49,8 +69,12 @@ def train(msg: Message, context: Context) -> Message:
     # Presupuesto de tiempo del entrenamiento local (0 = sin presupuesto)
     time_budget_s = float(context.run_config.get("local-time-budget-s", 0.0))
 
-    # Datos locales de este nodo
-    data = load_partition(partition_id, num_partitions, dataset=dataset)
+    # Training data of this node. If a device has no local data, the error goes
+    # back to the server as a failed reply and the node is left out of the round.
+    if data_source == "local":
+        data = load_local_data(os.environ.get("MODELS_DIR", "/opt/fedsbc/models"), model_name, dataset)
+    else:
+        data = load_partition(partition_id, num_partitions, dataset=dataset)
 
     # Modelo con los pesos globales entrantes
     model = build_model(dataset, lr=lr)
@@ -85,3 +109,16 @@ def train(msg: Message, context: Context) -> Message:
         }
     )
     return Message(content=reply, reply_to=msg)
+
+
+@app.query()
+def query(msg: Message, context: Context) -> Message:
+    """Answer the server's discovery: which device is this node (ID_DEVICE).
+
+    The server uses it to assign the data partitions (fl_edge.partitions).
+    """
+    device_id = str(context.node_config.get("device-id", ""))
+    return Message(
+        content=RecordDict({"node-info": ConfigRecord({"device-id": device_id})}),
+        reply_to=msg,
+    )

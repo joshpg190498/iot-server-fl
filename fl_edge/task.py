@@ -93,6 +93,47 @@ def partition_dirichlet(
     return parts
 
 
+def load_local_data(models_dir: str, model_name: str, dataset: str = "fashion_mnist") -> Dataset:
+    """Local training data of a device (data-source = "local", production).
+
+    Contract of the platform: every model has a folder
+        <models_dir>/<model_name>/data/*.npz
+    and each .npz file has two arrays:
+        x : images, shape (N, H, W) or (N, H, W, C); uint8 0-255 or float 0-1
+        y : integer labels, shape (N,)
+    All files are joined. The shape must match the model input (DATASET_META).
+    """
+    import glob
+
+    folder = os.path.join(models_dir, model_name, "data")
+    files = sorted(glob.glob(os.path.join(folder, "*.npz")))
+    if not files:
+        raise FileNotFoundError(f"no hay datos locales (*.npz) en {folder}")
+
+    meta = DATASET_META[dataset]
+    xs, ys = [], []
+    for path in files:
+        with np.load(path) as npz:
+            if "x" not in npz or "y" not in npz:
+                raise ValueError(f"{path}: debe tener los arreglos 'x' e 'y'")
+            x, y = npz["x"], npz["y"].reshape(-1)
+        # Same preprocessing as the public datasets
+        x = x.astype("float32") / 255.0 if x.dtype == np.uint8 else x.astype("float32")
+        if x.ndim == 3:
+            x = x[..., np.newaxis]
+        if x.shape[1:] != tuple(meta["shape"]):
+            raise ValueError(f"{path}: forma {x.shape[1:]}, el modelo espera {meta['shape']}")
+        if len(x) != len(y):
+            raise ValueError(f"{path}: {len(x)} ejemplos y {len(y)} etiquetas")
+        xs.append(x)
+        ys.append(y.astype("int64"))
+    x = np.concatenate(xs)
+    y = np.concatenate(ys)
+    if y.min() < 0 or y.max() >= meta["classes"]:
+        raise ValueError(f"etiquetas fuera de rango 0..{meta['classes'] - 1}")
+    return x, y
+
+
 def load_partition(
     partition_id: int,
     num_partitions: int,

@@ -36,6 +36,12 @@ except ImportError:  # pragma: no cover
     from flwr.server import Grid, ServerApp
 
 from fl_edge.metrics import RoundCSVLogger
+from fl_edge.partitions import (  # partitions assigned by the server
+    assign_partitions,
+    attach_partitions,
+    discover_nodes,
+    format_assignment,
+)
 from fl_edge.records import arrayrecord_to_ndarrays, ndarrays_to_arrayrecord
 from fl_edge.registry.models import try_register_version  # [registro]
 from fl_edge.strategies.registry import get_strategy, is_telemetry_strategy
@@ -152,12 +158,39 @@ def main(grid: Grid, context: Context) -> None:
         )
     strategy = get_strategy(strategy_name, **strategy_cfg)
 
+    # 5b) Data source. FEDSBC_ENV on the server decides it for all devices:
+    #       dev  -> "partition": each node trains on a slice of a public dataset
+    #       prod -> "local":     each node trains on its own data
+    #     The run config key "data-source" can override it for one run.
+    fedsbc_env = os.getenv("FEDSBC_ENV", "dev").strip().lower()
+    if fedsbc_env not in ("dev", "prod"):
+        raise ValueError(f"FEDSBC_ENV debe ser 'dev' o 'prod' (ahora: '{fedsbc_env}')")
+    data_source = str(run.get("data-source", "")).strip() or (
+        "local" if fedsbc_env == "prod" else "partition"
+    )
+    if data_source not in ("partition", "local"):
+        raise ValueError(f"data-source debe ser 'partition' o 'local' (ahora: '{data_source}')")
+    print(f"[server] entorno={fedsbc_env} | origen de datos={data_source}")
+
+    # 5c) Partitions (only with public datasets): the server asks each node for its
+    #     device-id and gives partition 0..N-1 in device-id order (reproducible).
+    #     num-partitions = 0 means one partition per connected node.
+    if data_source == "partition":
+        print(f"[server] esperando {min_nodes} nodos para asignar particiones...")
+        node_devices = discover_nodes(grid, min_nodes=min_nodes, timeout_s=timeout)
+        num_partitions = int(run.get("num-partitions", 0)) or len(node_devices)
+        assignment = assign_partitions(node_devices, num_partitions)
+        attach_partitions(strategy, assignment, num_partitions)
+        print(format_assignment(node_devices, assignment, num_partitions))
+
     # 6) Config de entrenamiento enviada a los clientes
     train_config = ConfigRecord(
         {
             "local-epochs": int(run["local-epochs"]),
             "batch-size": int(run["batch-size"]),
             "learning-rate": lr,
+            "data-source": data_source,
+            "model-name": model_name,
         }
     )
 
