@@ -55,9 +55,27 @@ def test_variants_isolate_effect_and_causes():
     assert hw.stress == pytest.approx(hw.hw) and hw.stress > 0
 
 
-def test_missing_telemetry_is_neutral_not_penalized():
-    r = node_health(NodeInput(100, 100, 100), HealthConfig(gamma=2.0))
+def test_missing_telemetry_neutral_when_policy_disabled():
+    # missing_hw_stress=None keeps the old rule: the hardware block is excluded.
+    r = node_health(NodeInput(100, 100, 100), HealthConfig(gamma=2.0, missing_hw_stress=None))
     assert r.missing_hw and r.hw == 0.0 and r.health == 1.0 and r.weight == 100.0
+
+
+def test_missing_telemetry_gets_mild_penalty_by_default():
+    # Step 3: no telemetry at all -> H = 0.5, so s = 0.5*e + 0.5*0.5 = 0.25 with e = 0.
+    cfg = HealthConfig(gamma=1.0)
+    silent = node_health(NodeInput(100, 100, 100), cfg)
+    assert silent.missing_hw and silent.hw == pytest.approx(0.5)
+    assert silent.stress == pytest.approx(0.25)
+    assert silent.sources["hw"] == "missing-penalty"
+    # A node that reports a moderate degradation is not worse off than one that reports nothing
+    reporting = node_health(NodeInput(100, 100, 100, cpu_psi=30.0, freq_ratio=0.8), cfg)
+    assert reporting.health > silent.health
+
+
+def test_missing_telemetry_policy_validation():
+    with pytest.raises(ValueError):
+        HealthConfig(missing_hw_stress=1.5)
 
 
 def test_fallbacks_when_psi_missing():

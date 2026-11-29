@@ -31,6 +31,7 @@ clientapp = "fl_edge.client_app:app"
 # Hiperparámetros del run. Se pueden sobreescribir en CLI con:
 #   uv run flwr run . local-sim --run-config "num-server-rounds=5 gamma=2.0"
 [tool.flwr.app.config]
+# Experiment design (one value per run; override with --run-config)
 num-server-rounds = 3
 fraction-train = 1.0
 local-epochs = 1
@@ -38,19 +39,24 @@ batch-size = 32
 learning-rate = 0.01
 round-timeout-seconds = 3600
 min-train-nodes = 2
-num-partitions = 0           # 0 = one data partition per connected node (assigned by the server)
-data-source = ""             # "" = decided by FEDSBC_ENV on the server (dev: partition, prod: local)
 strategy = "fedavg"          # 'fedavg' | 'telemetry_weighted' (via registry)
-gamma = 0.0                  # exponente de ponderación por salud (0 => FedAvg)
-dataset = "fashion_mnist"    # bring-up de M0 (CIFAR-10 llega en la campaña)
+dataset = "fashion_mnist"
 seed = 42
-local-time-budget-s = 60.0   # 0 = sin presupuesto
-lambda = 2.0
-alpha-work = 0.5
-telemetry-grace-s = 5.0
-persist-rounds = true
-calibration-rounds = 1       # rounds 1..N: neutral weights, measure each device baseline (no stress!)
-reuse-baseline = false       # with calibration-rounds = 0: reuse the last baseline saved in the DB
+
+# Platform settings: empty here = read from the server .env (FL_<KEY>, see .env.example
+# and fl_edge/settings.py). A value in --run-config still wins for one run.
+local-time-budget-s = ""
+num-partitions = ""
+data-source = ""
+gamma = ""
+lambda = ""
+alpha-work = ""
+calibration-rounds = ""
+reuse-baseline = ""
+telemetry-grace-s = ""
+telemetry-max-age-s = ""
+telemetry-missing-hw-stress = ""
+persist-rounds = ""
 
 [dependency-groups]
 dev = [

@@ -1,7 +1,7 @@
 """Registro de cada ronda y de cada actualización en ROUND_FL / UPDATES_FL.
 
 Es la tabla que alimenta el dashboard MLOps y el análisis del Capítulo 4
-(h_k y ω_k por dispositivo y ronda). Requiere 004_fl_rounds.sql y 006_device_baseline.sql.
+(h_k y ω_k por dispositivo y ronda). Requiere 004_fl_rounds.sql, 006_device_baseline.sql y 007_telemetry_source.sql.
 Las funciones lanzan excepción; quien las llama decide (la estrategia nunca
 deja que un fallo de registro tumbe el entrenamiento).
 """
@@ -42,7 +42,7 @@ def insert_updates(conn, round_id: int, rows: Iterable[Dict[str, Any]]) -> None:
             "TRAIN_LOSS", "TRAIN_ACCURACY", "CPU_PSI", "MEM_PSI", "FREQ_RATIO", "TEMP_MAX",
             "LOAD_PER_CORE", "RAM_PCT", "TELEMETRY_SAMPLES", "SIG_WORK", "SIG_CPU", "SIG_FREQ",
             "SIG_MEM", "SIG_TEMP", "HW_STRESS", "STRESS", "HEALTH_WEIGHT", "AGGREGATION_WEIGHT",
-            "EXPECTED_STEPS", "CALIBRATION"]
+            "EXPECTED_STEPS", "CALIBRATION", "TELEMETRY_SOURCE"]
     updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols[2:])
     sql = (f"INSERT INTO UPDATES_FL ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) "
            f"ON CONFLICT (ID_ROUND_FL, NODE_ID) DO UPDATE SET {updates}")
@@ -62,7 +62,8 @@ def insert_updates(conn, round_id: int, rows: Iterable[Dict[str, Any]]) -> None:
                               r.get("sig_work"), r.get("sig_cpu"), r.get("sig_freq"), r.get("sig_mem"),
                               r.get("sig_temp"), r.get("hw_stress"), r.get("stress"),
                               r.get("health"), r.get("weight_share"),
-                              r.get("expected_steps"), bool(r.get("calibration", False))))
+                              r.get("expected_steps"), bool(r.get("calibration", False)),
+                              r.get("telemetry_source")))
 
 
 def record_central(conn, *, model_name: str, run_id: str, server_round: int,

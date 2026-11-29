@@ -65,6 +65,7 @@ class TelemetryWeightedFedAvg(FedAvg):
         run_id: Optional[str] = None,
         strategy_name: str = "telemetry_weighted",
         telemetry_grace_s: float = 5.0,
+        telemetry_max_age_s: float = 120.0,
         persist: bool = True,
         calibration_rounds: int = 1,
         reuse_baseline: bool = False,
@@ -80,6 +81,9 @@ class TelemetryWeightedFedAvg(FedAvg):
         self.telemetry_grace_s = telemetry_grace_s
         self.persist = persist
         self.last_round: List[Dict[str, Any]] = []  # para tests y diagnóstico
+        # Step 3: no telemetry in the training window -> use the last known one if it
+        # is newer than this (seconds). 0 disables the fallback.
+        self.telemetry_max_age_s = max(0.0, float(telemetry_max_age_s))
         # v3: device baseline (capacity vs state), see fl_edge/aggregation/baseline.py
         #   calibration_rounds = N > 0: rounds 1..N use neutral weights and measure it
         #   calibration_rounds = 0 and reuse_baseline: load the last one from the DB
@@ -105,6 +109,9 @@ class TelemetryWeightedFedAvg(FedAvg):
         else:
             log(INFO, "\t├──> Línea base: %s", "reutilizar la última guardada" if self.reuse_baseline
                 else "sin calibración (fórmula absoluta)")
+        missing = "neutral" if c.missing_hw_stress is None else f"penalización H={c.missing_hw_stress}"
+        log(INFO, "\t├──> Telemetría faltante: último valor si tiene < %ss; si no, %s",
+            int(self.telemetry_max_age_s), missing)
 
     # ------------------------------------------------------------------ helpers
     def _connect(self):
@@ -142,13 +149,31 @@ class TelemetryWeightedFedAvg(FedAvg):
         }
 
     def _attach_telemetry(self, rows: List[Dict[str, Any]], conn) -> None:
-        from fl_edge.aggregation.telemetry import window_signals
+        """Telemetry of each node: its training window, else the last known values.
+
+        telemetry_source: 'window' (normal), 'last' (fallback within telemetry_max_age_s)
+        or 'none' (nothing: the formula applies the missing-telemetry policy).
+        """
+        from fl_edge.aggregation.telemetry import has_hw_signals, window_signals
 
         for r in rows:
+            r["telemetry_source"] = "none"
             if conn is None or not r["device_label"] or r["t_start"] is None or r["t_end"] is None:
                 continue
             try:
                 r.update(window_signals(conn, r["device_label"], r["t_start"], r["t_end"]))
+                if has_hw_signals(r):
+                    r["telemetry_source"] = "window"
+                elif self.telemetry_max_age_s > 0:
+                    # Nothing during training (agent stopped, data late...): the most recent
+                    # values of the last telemetry_max_age_s seconds before the window ends.
+                    last = window_signals(conn, r["device_label"],
+                                          r["t_end"] - self.telemetry_max_age_s, r["t_end"])
+                    if has_hw_signals(last):
+                        last.pop("window_start", None)
+                        last.pop("window_end", None)
+                        r.update(last)
+                        r["telemetry_source"] = "last"
             except Exception as exc:  # noqa: BLE001
                 log(WARNING, "[telemetry] %s: no se pudo leer la ventana (%s)", r["device_label"], exc)
                 conn.rollback()
@@ -306,8 +331,11 @@ class TelemetryWeightedFedAvg(FedAvg):
             "hechos", "esper", "trabajo", "cpuPSI", "frec", "memPSI", "temp", "s_k", "h_k", "peso")
         for r in rows:
             notes = []
-            if r["missing_hw"]:
-                notes.append("sin telemetría")
+            source = r.get("telemetry_source")
+            if source == "last":
+                notes.append("telemetría: último valor")
+            elif r["missing_hw"]:
+                notes.append("sin telemetría: penalización" if r.get("hw_stress") else "sin telemetría")
             if not calibrating and not r.get("has_baseline"):
                 notes.append("sin línea base")
             log(INFO, "[telemetry]   %-10s %5s %5s %6s %6s %6s %6s %6s | %5s %5s %5.1f%%%s",

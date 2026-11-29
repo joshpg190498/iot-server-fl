@@ -67,7 +67,9 @@ def train(msg: Message, context: Context) -> Message:
     batch_size = int(context.run_config["batch-size"])
     lr = float(context.run_config["learning-rate"])
     # Presupuesto de tiempo del entrenamiento local (0 = sin presupuesto)
-    time_budget_s = float(context.run_config.get("local-time-budget-s", 0.0))
+    # Comes from the server (.env or run config) in the training message
+    time_budget_s = float(msg.content["config"].get(
+        "local-time-budget-s", context.run_config.get("local-time-budget-s", 0.0) or 0.0))
 
     # Training data of this node. If a device has no local data, the error goes
     # back to the server as a failed reply and the node is left out of the round.

@@ -35,6 +35,7 @@ try:
 except ImportError:  # pragma: no cover
     from flwr.server import Grid, ServerApp
 
+from fl_edge import settings  # platform settings: .env on the server, run config per run
 from fl_edge.metrics import RoundCSVLogger
 from fl_edge.partitions import (  # partitions assigned by the server
     assign_partitions,
@@ -67,7 +68,7 @@ def main(grid: Grid, context: Context) -> None:
     timeout = float(run["round-timeout-seconds"])
     dataset = str(run["dataset"])
     strategy_name = str(run["strategy"])
-    gamma = float(run["gamma"])
+    gamma = settings.get(run, "gamma")
     lr = float(run["learning-rate"])
     # [registro] opcionales: si no están en pyproject se usan estos valores
     model_name = str(run.get("model-name", "fashion-cnn"))
@@ -146,17 +147,20 @@ def main(grid: Grid, context: Context) -> None:
         min_available_nodes=min_nodes,
     )
     if is_telemetry_strategy(strategy_name):
-        # [telemetría] parámetros de la fórmula (opcionales en pyproject)
+        # [telemetría] parámetros de la fórmula: .env del servidor o --run-config
+        missing_stress = settings.get(run, "telemetry-missing-hw-stress")
         strategy_cfg.update(
             gamma=gamma,
-            lam=float(run.get("lambda", 2.0)),
-            alpha=float(run.get("alpha-work", 0.5)),
+            lam=settings.get(run, "lambda"),
+            alpha=settings.get(run, "alpha-work"),
+            health_overrides={"missing_hw_stress": None if missing_stress < 0 else missing_stress},
             model_name=model_name,
             run_id=f"{strategy_name}-{run_label}",
-            telemetry_grace_s=float(run.get("telemetry-grace-s", 5.0)),
-            persist=_as_bool(run.get("persist-rounds", True)),
-            calibration_rounds=int(run.get("calibration-rounds", 1)),
-            reuse_baseline=_as_bool(run.get("reuse-baseline", False)),
+            telemetry_grace_s=settings.get(run, "telemetry-grace-s"),
+            telemetry_max_age_s=settings.get(run, "telemetry-max-age-s"),
+            persist=settings.get(run, "persist-rounds"),
+            calibration_rounds=settings.get(run, "calibration-rounds"),
+            reuse_baseline=settings.get(run, "reuse-baseline"),
         )
     strategy = get_strategy(strategy_name, **strategy_cfg)
 
@@ -167,7 +171,7 @@ def main(grid: Grid, context: Context) -> None:
     fedsbc_env = os.getenv("FEDSBC_ENV", "dev").strip().lower()
     if fedsbc_env not in ("dev", "prod"):
         raise ValueError(f"FEDSBC_ENV debe ser 'dev' o 'prod' (ahora: '{fedsbc_env}')")
-    data_source = str(run.get("data-source", "")).strip() or (
+    data_source = settings.get(run, "data-source").strip() or (
         "local" if fedsbc_env == "prod" else "partition"
     )
     if data_source not in ("partition", "local"):
@@ -180,7 +184,7 @@ def main(grid: Grid, context: Context) -> None:
     if data_source == "partition":
         print(f"[server] esperando {min_nodes} nodos para asignar particiones...")
         node_devices = discover_nodes(grid, min_nodes=min_nodes, timeout_s=timeout)
-        num_partitions = int(run.get("num-partitions", 0)) or len(node_devices)
+        num_partitions = settings.get(run, "num-partitions") or len(node_devices)
         assignment = assign_partitions(node_devices, num_partitions)
         attach_partitions(strategy, assignment, num_partitions)
         print(format_assignment(node_devices, assignment, num_partitions))
@@ -193,6 +197,7 @@ def main(grid: Grid, context: Context) -> None:
             "learning-rate": lr,
             "data-source": data_source,
             "model-name": model_name,
+            "local-time-budget-s": settings.get(run, "local-time-budget-s"),
         }
     )
 
@@ -201,6 +206,8 @@ def main(grid: Grid, context: Context) -> None:
         f"min_nodes={min_nodes} | dataset={dataset} | gamma={gamma}"
     )
     print(f"[server] metricas por ronda -> {csv_path}")
+    print("[config] configuración de la corrida (valor y origen):")
+    print(settings.describe(run))
 
     # 7) Ejecutar el aprendizaje federado
     strategy.start(

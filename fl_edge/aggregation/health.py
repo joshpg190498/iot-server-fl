@@ -17,6 +17,11 @@ ver fl_edge/aggregation/baseline.py):
     θ_k      = rango térmico de su clase de hardware (la Pi 3 B+ limita desde 60 °C)
 Sin línea base (nodo nuevo o sin calibrar) se usa la fórmula anterior (absoluta).
 
+Telemetría faltante (paso 3): si no hay ninguna señal de hardware en la ventana ni en los
+últimos `max_age` segundos, el bloque de causas vale `missing_hw_stress` (p. ej. 0,5,
+penalización leve) en lugar de excluirse. Así no reportar nunca sale mejor que reportar un
+estado degradado. missing_hw_stress = None conserva la regla anterior (neutral).
+
     H_k = Σ w_i·x_i / Σ w_i      sobre las señales de hardware DISPONIBLES
     s_k = α·e_k + (1-α)·H_k       (variante 'combined')
         = e_k                     (variante 'work': solo efecto)
@@ -62,12 +67,16 @@ class HealthConfig:
     # v3: exceso de PSI sobre la línea base del dispositivo -> [0, 1]
     cpu_psi_excess_range: Tuple[float, float] = (0.0, 50.0)
     mem_psi_excess_range: Tuple[float, float] = (0.0, 20.0)
+    # Paso 3: H_k de un nodo sin ninguna telemetría de hardware (None = neutral, se excluye)
+    missing_hw_stress: Optional[float] = 0.5
 
     def __post_init__(self) -> None:
         if self.variant not in VARIANTS:
             raise ValueError(f"variante desconocida '{self.variant}'; use una de {VARIANTS}")
         if self.lam < 0 or self.gamma < 0 or not 0.0 <= self.alpha <= 1.0:
             raise ValueError("se requiere lam >= 0, gamma >= 0 y 0 <= alpha <= 1")
+        if self.missing_hw_stress is not None and not 0.0 <= self.missing_hw_stress <= 1.0:
+            raise ValueError("missing_hw_stress debe estar entre 0 y 1 (o ser None)")
 
 
 @dataclass
@@ -174,15 +183,20 @@ def node_health(node: NodeInput, cfg: HealthConfig) -> NodeHealth:
     total_w = sum(w for _, w in pairs)
     hw = sum(x * w for x, w in pairs) / total_w if total_w > 0 else 0.0
     missing_hw = total_w == 0
+    # Paso 3: without any hardware telemetry the cause block gets a mild penalty
+    # (missing_hw_stress) instead of counting as healthy. None keeps the old rule.
+    penalize_missing = missing_hw and cfg.missing_hw_stress is not None
+    if penalize_missing:
+        hw = cfg.missing_hw_stress
+        sources["hw"] = "missing-penalty"
 
     if cfg.variant == "work":
         s = e
     elif cfg.variant == "hw":
         s = hw
-    elif missing_hw:
-        # Misma regla que dentro de H: el bloque ausente se excluye y se renormaliza.
-        # Si contara como 0, la falta de telemetría reduciría a la mitad la
-        # penalización por déficit de trabajo.
+    elif missing_hw and not penalize_missing:
+        # Old rule: the absent block is excluded. If it counted as 0, missing
+        # telemetry would halve the work-deficit penalty.
         s = e
     else:
         s = cfg.alpha * e + (1.0 - cfg.alpha) * hw

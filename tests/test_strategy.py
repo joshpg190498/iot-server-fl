@@ -1,7 +1,7 @@
 """Tests de TelemetryWeightedFedAvg contra la API real de Flower (FedAvg, ArrayRecord).
 
     uv run pytest -v tests/test_strategy.py
-    # con BD de prueba (001..006 aplicados): lee telemetría y registra la ronda
+    # con BD de prueba (001..007 aplicados): lee telemetría y registra la ronda
     PG_TEST_URL=postgresql://user:pass@host:5432/db uv run pytest -v tests/test_strategy.py
 """
 
@@ -42,10 +42,11 @@ def first_array(arrays: ArrayRecord) -> np.ndarray:
 
 
 def make(name="telemetry_weighted", **kw):
-    # calibration_rounds=0: these tests check the formula without the v3 baseline
+    # calibration_rounds=0 and missing_hw_stress=None: these tests check the formula
+    # without the v3 baseline and with the old (neutral) missing-telemetry rule
     base = dict(fraction_evaluate=0.0, min_train_nodes=2, min_available_nodes=2,
                 persist=False, telemetry_grace_s=0.0, db_url="postgresql://nadie@127.0.0.1:1/x",
-                calibration_rounds=0)
+                calibration_rounds=0, health_overrides={"missing_hw_stress": None})
     base.update(kw)
     return get_strategy(name, **base)
 
@@ -101,6 +102,14 @@ def test_calibration_round_is_neutral_and_then_capacity_is_not_penalized():
     pi3, pi4 = s.last_round
     assert pi3["sig_work"] == pytest.approx(0.5)
     assert pi3["weight_share"] < 0.5 < pi4["weight_share"]
+
+
+def test_missing_telemetry_penalty_is_applied_by_the_strategy():
+    # Without DB nobody has telemetry: with the step-3 policy both get H = 0.5.
+    s = make(gamma=1.0, health_overrides={"missing_hw_stress": 0.5})
+    s.aggregate_train(1, [reply(0.0, 500, "A", 1), reply(1.0, 500, "B", 2)])
+    assert all(r["missing_hw"] and r["hw_stress"] == pytest.approx(0.5) for r in s.last_round)
+    assert all(r["telemetry_source"] == "none" for r in s.last_round)
 
 
 # --------------------------------------------------------------------------- con BD

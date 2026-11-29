@@ -97,3 +97,11 @@ def window_signals(conn, device: str, t_start_unix: float, t_end_unix: float) ->
         out["samples"] = int(_scalar(cur, """SELECT COUNT(*) FROM CPU_FREQUENCY
             WHERE ID_DEVICE = %s AND COLLECTED_AT_UTC BETWEEN %s AND %s""", (device, t0, t1)) or 0)
     return out
+
+
+HW_KEYS = ("cpu_psi", "mem_psi", "freq_ratio", "temp_max", "ram_pct", "load_per_core")
+
+
+def has_hw_signals(values: Dict[str, Any]) -> bool:
+    """True if at least one hardware signal is present."""
+    return any(values.get(k) is not None for k in HW_KEYS)
