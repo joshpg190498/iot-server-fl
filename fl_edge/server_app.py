@@ -155,6 +155,8 @@ def main(grid: Grid, context: Context) -> None:
             run_id=f"{strategy_name}-{run_label}",
             telemetry_grace_s=float(run.get("telemetry-grace-s", 5.0)),
             persist=_as_bool(run.get("persist-rounds", True)),
+            calibration_rounds=int(run.get("calibration-rounds", 1)),
+            reuse_baseline=_as_bool(run.get("reuse-baseline", False)),
         )
     strategy = get_strategy(strategy_name, **strategy_cfg)
 

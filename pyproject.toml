@@ -49,6 +49,8 @@ lambda = 2.0
 alpha-work = 0.5
 telemetry-grace-s = 5.0
 persist-rounds = true
+calibration-rounds = 1       # rounds 1..N: neutral weights, measure each device baseline (no stress!)
+reuse-baseline = false       # with calibration-rounds = 0: reuse the last baseline saved in the DB
 
 [dependency-groups]
 dev = [

@@ -42,6 +42,9 @@ except ImportError:  # pragma: no cover
     def log(level, msg, *args):  # type: ignore[no-redef]
         logging.getLogger("flwr").log(level, msg, *args)
 
+from dataclasses import replace
+
+from fl_edge.aggregation.baseline import Baseline, Calibration, thermal_range
 from fl_edge.aggregation.health import HealthConfig, NodeInput, compute_weights
 
 WEIGHT_KEY = "fl-weight"  # clave temporal con ω_k (se quita tras agregar)
@@ -63,6 +66,8 @@ class TelemetryWeightedFedAvg(FedAvg):
         strategy_name: str = "telemetry_weighted",
         telemetry_grace_s: float = 5.0,
         persist: bool = True,
+        calibration_rounds: int = 1,
+        reuse_baseline: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -75,6 +80,15 @@ class TelemetryWeightedFedAvg(FedAvg):
         self.telemetry_grace_s = telemetry_grace_s
         self.persist = persist
         self.last_round: List[Dict[str, Any]] = []  # para tests y diagnóstico
+        # v3: device baseline (capacity vs state), see fl_edge/aggregation/baseline.py
+        #   calibration_rounds = N > 0: rounds 1..N use neutral weights and measure it
+        #   calibration_rounds = 0 and reuse_baseline: load the last one from the DB
+        self.calibration_rounds = max(0, int(calibration_rounds))
+        self.reuse_baseline = reuse_baseline
+        self.calibration = Calibration()
+        self.baselines: Dict[str, Baseline] = {}
+        self.hw_classes: Dict[str, str] = {}
+        self._profiles_loaded = False
 
     @property
     def gamma(self) -> float:
@@ -85,6 +99,12 @@ class TelemetryWeightedFedAvg(FedAvg):
         c = self.health_cfg
         log(INFO, "\t├──> Telemetría: variante=%s γ=%s λ=%s α=%s pesos(c,f,m,θ)=(%s,%s,%s,%s)",
             c.variant, c.gamma, c.lam, c.alpha, c.w_cpu, c.w_freq, c.w_mem, c.w_temp)
+        if self.calibration_rounds:
+            log(INFO, "\t├──> Línea base: rondas de calibración 1..%s (pesos neutros, sin estrés)",
+                self.calibration_rounds)
+        else:
+            log(INFO, "\t├──> Línea base: %s", "reutilizar la última guardada" if self.reuse_baseline
+                else "sin calibración (fórmula absoluta)")
 
     # ------------------------------------------------------------------ helpers
     def _connect(self):
@@ -133,6 +153,66 @@ class TelemetryWeightedFedAvg(FedAvg):
                 log(WARNING, "[telemetry] %s: no se pudo leer la ventana (%s)", r["device_label"], exc)
                 conn.rollback()
 
+    def _load_profiles(self, devices: List[str], conn) -> None:
+        """Once per run: hardware class of each device and, if asked, saved baselines."""
+        if self._profiles_loaded or conn is None:
+            return
+        self._profiles_loaded = True
+        try:
+            from fl_edge.aggregation.baseline import load_baselines, load_hw_classes
+
+            self.hw_classes = load_hw_classes(conn, devices)
+            if self.calibration_rounds == 0 and self.reuse_baseline:
+                self.baselines = load_baselines(conn, self.model_name, devices)
+                self._log_baselines("reutilizada de la BD")
+        except Exception as exc:  # noqa: BLE001
+            conn.rollback()
+            log(WARNING, "[baseline] no se pudo leer perfiles/línea base (%s)", exc)
+
+    def _finish_calibration(self, conn) -> None:
+        self.baselines = self.calibration.baselines()
+        self._log_baselines("calibrada en esta corrida")
+        if self.persist and conn is not None and self.baselines:
+            try:
+                from fl_edge.aggregation.baseline import save_baselines
+
+                save_baselines(conn, self.model_name, self.run_id, self.baselines)
+                conn.commit()
+            except Exception as exc:  # noqa: BLE001
+                conn.rollback()
+                log(WARNING, "[baseline] no se pudo guardar la línea base (%s)", exc)
+
+    def _log_baselines(self, origin: str) -> None:
+        def f(v, fmt="{:.1f}"):
+            return "  -  " if v is None else fmt.format(v)
+
+        log(INFO, "[baseline] línea base por dispositivo (%s):", origin)
+        log(INFO, "[baseline]   %-10s %9s %6s %6s %6s  %-9s %s", "device", "pasos/s", "cpuPSI",
+            "memPSI", "temp", "clase", "rango térmico")
+        for device, b in sorted(self.baselines.items()):
+            hw_class = self.hw_classes.get(device, "")
+            t_range = thermal_range(hw_class) or self.health_cfg.temp_range
+            log(INFO, "[baseline]   %-10s %9.2f %6s %6s %6s  %-9s %s-%s °C", device[:10],
+                b.steps_per_sec, f(b.cpu_psi), f(b.mem_psi), f(b.temp_max, "{:.0f}"),
+                hw_class or "(sin)", t_range[0], t_range[1])
+
+    def _node_input(self, r: Dict[str, Any], use_baseline: bool) -> NodeInput:
+        device = r["device_label"]
+        b = self.baselines.get(device) if use_baseline else None
+        duration = (r["t_end"] - r["t_start"]) if r["t_start"] is not None and r["t_end"] is not None else None
+        r["has_baseline"] = b is not None
+        return NodeInput(
+            num_examples=r["num_examples"], steps_done=r["steps_done"],
+            steps_planned=r["steps_planned"], cpu_psi=r.get("cpu_psi"),
+            load_per_core=r.get("load_per_core"), mem_psi=r.get("mem_psi"),
+            ram_pct=r.get("ram_pct"), freq_ratio=r.get("freq_ratio"), temp_max=r.get("temp_max"),
+            train_seconds=duration,
+            base_rate=b.steps_per_sec if b else None,
+            base_cpu_psi=b.cpu_psi if b else None,
+            base_mem_psi=b.mem_psi if b else None,
+            temp_range=thermal_range(self.hw_classes.get(device)),
+        )
+
     # --------------------------------------------------------------- agregación
     def aggregate_train(self, server_round: int, replies: Iterable[Any]):
         valid_replies, _ = self._check_and_log_replies(list(replies), is_train=True)
@@ -147,19 +227,21 @@ class TelemetryWeightedFedAvg(FedAvg):
             time.sleep(self.telemetry_grace_s)
         self._attach_telemetry(rows, conn)
 
-        # 2) Salud y peso de cada nodo
-        results = compute_weights(
-            [NodeInput(num_examples=r["num_examples"], steps_done=r["steps_done"],
-                       steps_planned=r["steps_planned"], cpu_psi=r.get("cpu_psi"),
-                       load_per_core=r.get("load_per_core"), mem_psi=r.get("mem_psi"),
-                       ram_pct=r.get("ram_pct"), freq_ratio=r.get("freq_ratio"),
-                       temp_max=r.get("temp_max")) for r in rows],
-            self.health_cfg,
-        )
+        self._load_profiles([r["device_label"] for r in rows if r["device_label"]], conn)
+
+        # 2) Salud y peso de cada nodo. In calibration rounds the weights are neutral
+        #    (γ = 0, same as FedAvg) and the round feeds the device baseline.
+        calibrating = server_round <= self.calibration_rounds
+        cfg = replace(self.health_cfg, gamma=0.0) if calibrating else self.health_cfg
+        results = compute_weights([self._node_input(r, not calibrating) for r in rows], cfg)
         for r, h in zip(rows, results):
             r.update(sig_work=h.work, sig_cpu=h.cpu, sig_freq=h.freq, sig_mem=h.mem,
                      sig_temp=h.temp, hw_stress=h.hw, stress=h.stress, health=h.health,
-                     weight=h.weight, weight_share=h.weight_share, missing_hw=h.missing_hw)
+                     weight=h.weight, weight_share=h.weight_share, missing_hw=h.missing_hw,
+                     expected_steps=h.expected_steps, calibration=calibrating)
+        if calibrating:
+            for r in rows:
+                self.calibration.add(r)
 
         # 3) Promedio ponderado por ω_k con la MISMA función que usa FedAvg
         contents = [m.content for m in valid_replies]
@@ -172,8 +254,10 @@ class TelemetryWeightedFedAvg(FedAvg):
                 del next(iter(content.metric_records.values()))[WEIGHT_KEY]
         metrics = self.train_metrics_aggr_fn(contents, self.weighted_by_key)
 
-        self._log_round(server_round, rows)
+        self._log_round(server_round, rows, calibrating)
         self.last_round = rows
+        if calibrating and server_round == self.calibration_rounds:
+            self._finish_calibration(conn)
 
         # 4) Registro (nunca bloquea el entrenamiento)
         if self.persist and conn is not None:
@@ -212,17 +296,24 @@ class TelemetryWeightedFedAvg(FedAvg):
             conn.close()
 
     @staticmethod
-    def _log_round(server_round: int, rows: List[Dict[str, Any]]) -> None:
+    def _log_round(server_round: int, rows: List[Dict[str, Any]], calibrating: bool = False) -> None:
         def f(v, fmt="{:.2f}"):
             return "  -  " if v is None else fmt.format(v)
 
-        log(INFO, "[telemetry] ronda %s: salud y peso por nodo", server_round)
-        log(INFO, "[telemetry]   %-10s %6s %6s %6s %6s %6s | %5s %5s %6s", "device",
-            "trabajo", "cpuPSI", "frec", "memPSI", "temp", "s_k", "h_k", "peso")
+        title = "calibración (pesos neutros)" if calibrating else "salud y peso por nodo"
+        log(INFO, "[telemetry] ronda %s: %s", server_round, title)
+        log(INFO, "[telemetry]   %-10s %5s %5s %6s %6s %6s %6s %6s | %5s %5s %6s", "device",
+            "hechos", "esper", "trabajo", "cpuPSI", "frec", "memPSI", "temp", "s_k", "h_k", "peso")
         for r in rows:
-            log(INFO, "[telemetry]   %-10s %6s %6s %6s %6s %6s | %5s %5s %5.1f%%%s",
+            notes = []
+            if r["missing_hw"]:
+                notes.append("sin telemetría")
+            if not calibrating and not r.get("has_baseline"):
+                notes.append("sin línea base")
+            log(INFO, "[telemetry]   %-10s %5s %5s %6s %6s %6s %6s %6s | %5s %5s %5.1f%%%s",
                 (r["device_label"] or f"node{r['node_id']}")[:10],
-                f(r.get("steps_done") and r.get("steps_planned") and r["steps_done"] / r["steps_planned"]),
+                f(r.get("steps_done"), "{:.0f}"), f(r.get("expected_steps"), "{:.0f}"),
+                f(1.0 - r["sig_work"]),
                 f(r.get("cpu_psi"), "{:.1f}"), f(r.get("freq_ratio")), f(r.get("mem_psi"), "{:.1f}"),
                 f(r.get("temp_max"), "{:.0f}"), f(r["stress"]), f(r["health"]),
-                100 * r["weight_share"], "  (sin telemetría)" if r["missing_hw"] else "")
+                100 * r["weight_share"], f"  ({', '.join(notes)})" if notes else "")

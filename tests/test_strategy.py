@@ -1,7 +1,7 @@
 """Tests de TelemetryWeightedFedAvg contra la API real de Flower (FedAvg, ArrayRecord).
 
     uv run pytest -v tests/test_strategy.py
-    # con BD de prueba (001..004 aplicados): lee telemetría y registra la ronda
+    # con BD de prueba (001..006 aplicados): lee telemetría y registra la ronda
     PG_TEST_URL=postgresql://user:pass@host:5432/db uv run pytest -v tests/test_strategy.py
 """
 
@@ -42,8 +42,10 @@ def first_array(arrays: ArrayRecord) -> np.ndarray:
 
 
 def make(name="telemetry_weighted", **kw):
+    # calibration_rounds=0: these tests check the formula without the v3 baseline
     base = dict(fraction_evaluate=0.0, min_train_nodes=2, min_available_nodes=2,
-                persist=False, telemetry_grace_s=0.0, db_url="postgresql://nadie@127.0.0.1:1/x")
+                persist=False, telemetry_grace_s=0.0, db_url="postgresql://nadie@127.0.0.1:1/x",
+                calibration_rounds=0)
     base.update(kw)
     return get_strategy(name, **base)
 
@@ -74,6 +76,31 @@ def test_hw_variant_ignores_work():
     s = make("telemetry_hw", gamma=2.0)
     s.aggregate_train(1, [reply(0.0, 500, steps=(10, 100)), reply(1.0, 500)])
     assert all(r["health"] == 1.0 for r in s.last_round)  # sin telemetría y sin efecto -> neutral
+
+
+def test_calibration_round_is_neutral_and_then_capacity_is_not_penalized():
+    # NODE-PI3 is slow by design: 150 of 625 steps in 60 s (2.5 steps/s), always.
+    # NODE-PI4 completes everything. Round 1 calibrates (neutral weights); in round 2
+    # the slow device is compared with its own baseline, so it keeps its weight.
+    s = make(gamma=1.0, calibration_rounds=1)
+    replies = lambda: [reply(0.0, 500, "NODE-PI3", 1, steps=(150, 625)),  # noqa: E731
+                       reply(1.0, 500, "NODE-PI4", 2, steps=(625, 625))]
+    s.aggregate_train(1, replies())
+    assert all(r["calibration"] for r in s.last_round)
+    assert [r["weight_share"] for r in s.last_round] == pytest.approx([0.5, 0.5])
+    assert s.baselines["NODE-PI3"].steps_per_sec == pytest.approx(2.5)
+
+    s.aggregate_train(2, replies())
+    pi3, pi4 = s.last_round
+    assert pi3["expected_steps"] == pytest.approx(150) and pi3["sig_work"] == pytest.approx(0.0)
+    assert pi3["weight_share"] == pytest.approx(0.5)
+
+    # Round 3: the Pi 3 is degraded (half of its own speed) -> now it loses weight.
+    s.aggregate_train(3, [reply(0.0, 500, "NODE-PI3", 1, steps=(75, 625)),
+                          reply(1.0, 500, "NODE-PI4", 2, steps=(625, 625))])
+    pi3, pi4 = s.last_round
+    assert pi3["sig_work"] == pytest.approx(0.5)
+    assert pi3["weight_share"] < 0.5 < pi4["weight_share"]
 
 
 # --------------------------------------------------------------------------- con BD

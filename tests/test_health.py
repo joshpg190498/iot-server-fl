@@ -88,3 +88,45 @@ def test_planned_steps():
     assert planned_steps(30000, 1, 32) == 938
     assert planned_steps(30000, 2, 32) == 1876
     assert planned_steps(0, 1, 32) == 0
+
+
+# ---------------------------------------------------------------- v3: line base
+def test_baseline_slow_but_healthy_device_is_not_penalized():
+    # Pi 3: 4 steps/s normally; trained 60 s and did 240 of 625 planned steps.
+    # Absolute formula: e = 1 - 240/625 = 0.62. With its baseline: expected 240 -> e = 0.
+    absolute = node_health(NodeInput(500, 240, 625), HealthConfig())
+    relative = node_health(NodeInput(500, 240, 625, train_seconds=60, base_rate=4.0), HealthConfig())
+    assert absolute.work == pytest.approx(1 - 240 / 625)
+    assert relative.expected_steps == pytest.approx(240)
+    assert relative.work == pytest.approx(0.0)
+    assert relative.sources["work"] == "baseline"
+
+
+def test_baseline_degraded_device_is_penalized():
+    # Same Pi 3 under stress: 120 steps in 60 s -> half of its own normal.
+    r = node_health(NodeInput(500, 120, 625, train_seconds=60, base_rate=4.0), HealthConfig())
+    assert r.work == pytest.approx(0.5)
+
+
+def test_baseline_expected_never_exceeds_planned():
+    # Fast device: its baseline would allow 1200 steps but only 625 were planned.
+    r = node_health(NodeInput(500, 625, 625, train_seconds=60, base_rate=20.0), HealthConfig())
+    assert r.expected_steps == 625 and r.work == 0.0
+
+
+def test_psi_is_measured_as_excess_over_baseline():
+    cfg = HealthConfig()
+    normal = node_health(NodeInput(100, 100, 100, cpu_psi=10.0, base_cpu_psi=10.0), cfg)
+    busy = node_health(NodeInput(100, 100, 100, cpu_psi=35.0, base_cpu_psi=10.0), cfg)
+    assert normal.cpu == 0.0 and normal.sources["cpu"] == "psi-excess"
+    assert busy.cpu == pytest.approx(25 / 50)
+    mem = node_health(NodeInput(100, 100, 100, mem_psi=12.0, base_mem_psi=2.0), cfg)
+    assert mem.mem == pytest.approx(10 / 20)
+
+
+def test_thermal_range_by_hardware_class():
+    cfg = HealthConfig()
+    pi4 = node_health(NodeInput(100, 100, 100, temp_max=65), cfg)
+    pi3bplus = node_health(NodeInput(100, 100, 100, temp_max=65, temp_range=(55.0, 75.0)), cfg)
+    assert pi4.temp == 0.0
+    assert pi3bplus.temp == pytest.approx(0.5)
