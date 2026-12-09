@@ -69,6 +69,8 @@ class TelemetryWeightedFedAvg(FedAvg):
         persist: bool = True,
         calibration_rounds: int = 1,
         reuse_baseline: bool = False,
+        proximal_mu: float = 0.0,
+        local_momentum: float = 0.9,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -93,6 +95,12 @@ class TelemetryWeightedFedAvg(FedAvg):
         self.baselines: Dict[str, Baseline] = {}
         self.hw_classes: Dict[str, str] = {}
         self._profiles_loaded = False
+        # FedProx: weight of the proximal term the clients add to their local loss
+        # (sent as "proximal-mu"; 0 = plain local SGD). Local momentum is also used by
+        # FedNova to normalize the updates; the client trains with the same value.
+        self.proximal_mu = max(0.0, float(proximal_mu))
+        self.local_momentum = float(local_momentum)
+        self._global_arrays = None  # global model sent in the current round
 
     @property
     def gamma(self) -> float:
@@ -238,6 +246,26 @@ class TelemetryWeightedFedAvg(FedAvg):
             temp_range=thermal_range(self.hw_classes.get(device)),
         )
 
+    # ------------------------------------------------------------ configuración
+    def configure_train(self, server_round, arrays, config, grid):
+        """Keep the global model of the round (FedNova needs it) and add the
+        local-training settings that every strategy of the family shares."""
+        self._global_arrays = arrays
+        config["local-momentum"] = self.local_momentum
+        config["proximal-mu"] = self.proximal_mu
+        return super().configure_train(server_round, arrays, config, grid)
+
+    def _aggregate_arrays(self, contents, results, rows):
+        """FedAvg: average of the local models weighted by omega_k (same function as
+        Flower's FedAvg). FedNova overrides this method."""
+        for content, h in zip(contents, results):
+            next(iter(content.metric_records.values()))[WEIGHT_KEY] = float(h.weight)
+        try:
+            return aggregate_arrayrecords(contents, WEIGHT_KEY)
+        finally:
+            for content in contents:
+                del next(iter(content.metric_records.values()))[WEIGHT_KEY]
+
     # --------------------------------------------------------------- agregación
     def aggregate_train(self, server_round: int, replies: Iterable[Any]):
         valid_replies, _ = self._check_and_log_replies(list(replies), is_train=True)
@@ -268,15 +296,10 @@ class TelemetryWeightedFedAvg(FedAvg):
             for r in rows:
                 self.calibration.add(r)
 
-        # 3) Promedio ponderado por ω_k con la MISMA función que usa FedAvg
+        # 3) Agregación con los pesos ω_k: FedAvg (promedio ponderado) o FedNova
+        #    (actualizaciones normalizadas por pasos), según la clase
         contents = [m.content for m in valid_replies]
-        for content, h in zip(contents, results):
-            next(iter(content.metric_records.values()))[WEIGHT_KEY] = float(h.weight)
-        try:
-            arrays = aggregate_arrayrecords(contents, WEIGHT_KEY)
-        finally:
-            for content in contents:
-                del next(iter(content.metric_records.values()))[WEIGHT_KEY]
+        arrays = self._aggregate_arrays(contents, results, rows)
         metrics = self.train_metrics_aggr_fn(contents, self.weighted_by_key)
 
         self._log_round(server_round, rows, calibrating)
@@ -345,3 +368,28 @@ class TelemetryWeightedFedAvg(FedAvg):
                 f(r.get("cpu_psi"), "{:.1f}"), f(r.get("freq_ratio")), f(r.get("mem_psi"), "{:.1f}"),
                 f(r.get("temp_max"), "{:.0f}"), f(r["stress"]), f(r["health"]),
                 100 * r["weight_share"], f"  ({', '.join(notes)})" if notes else "")
+
+
+class TelemetryWeightedFedNova(TelemetryWeightedFedAvg):
+    """FedNova (Wang et al., NeurIPS 2020) with the same health weights.
+
+    Only the averaging changes: each update is normalized by its local work before
+    averaging (fl_edge/aggregation/fednova.py), so the nodes that train more steps do
+    not pull the model towards their own objective. The weights p_k = omega_k / sum
+    come from the health formula as in the FedAvg version:
+        gamma = 0  -> plain FedNova (baseline)
+        gamma > 0  -> FedNova + health (the contribution on top of FedNova)
+    """
+
+    def _aggregate_arrays(self, contents, results, rows):
+        from fl_edge.aggregation.fednova import fednova_aggregate
+        from fl_edge.records import arrayrecord_to_ndarrays, ndarrays_to_arrayrecord
+
+        if self._global_arrays is None:  # pragma: no cover - configure_train always runs first
+            raise RuntimeError("FedNova necesita el modelo global de la ronda")
+        global_w = arrayrecord_to_ndarrays(self._global_arrays)
+        local_w = [arrayrecord_to_ndarrays(next(iter(c.array_records.values()))) for c in contents]
+        taus = [float(r.get("steps_done") or 0.0) for r in rows]
+        omegas = [float(h.weight) for h in results]
+        new_w = fednova_aggregate(global_w, local_w, omegas, taus, rho=self.local_momentum)
+        return ndarrays_to_arrayrecord(new_w)

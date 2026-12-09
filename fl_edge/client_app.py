@@ -83,11 +83,17 @@ def train(msg: Message, context: Context) -> Message:
     global_ndarrays = arrayrecord_to_ndarrays(msg.content["arrays"])
     set_weights(model, global_ndarrays)
 
+    # Local optimizer settings sent by the server: momentum (FedNova normalizes with
+    # the same value) and the FedProx proximal term (0 for every other strategy)
+    train_cfg = msg.content["config"]
+    momentum = float(train_cfg.get("local-momentum", 0.9))
+    proximal_mu = float(train_cfg.get("proximal-mu", 0.0))
+
     # Entrenamiento local, capturando la ventana temporal (para telemetría)
     t_start = time.time()
     n_examples, metrics = train_local(
         model, data, epochs=local_epochs, batch_size=batch_size, lr=lr,
-        time_budget_s=time_budget_s,
+        momentum=momentum, time_budget_s=time_budget_s, proximal_mu=proximal_mu,
     )
     t_end = time.time()
 

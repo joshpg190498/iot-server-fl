@@ -112,6 +112,51 @@ def test_missing_telemetry_penalty_is_applied_by_the_strategy():
     assert all(r["telemetry_source"] == "none" for r in s.last_round)
 
 
+def _global(value: float) -> ArrayRecord:
+    return ArrayRecord([np.full((2, 2), value, dtype=np.float32), np.array([value], dtype=np.float32)])
+
+
+def test_baselines_force_gamma_zero_and_only_fedprox_keeps_mu():
+    assert make("fedavg", gamma=2.0, proximal_mu=0.1).gamma == 0.0
+    assert make("fedavg", proximal_mu=0.1).proximal_mu == 0.0
+    assert make("fedprox", gamma=2.0, proximal_mu=0.1).proximal_mu == pytest.approx(0.1)
+    assert make("fedprox", gamma=2.0, proximal_mu=0.1).gamma == 0.0
+    assert make("fednova", gamma=2.0).gamma == 0.0
+    assert make("fednova_health", gamma=2.0).gamma == 2.0
+    assert make("telemetry_weighted", gamma=2.0).gamma == 2.0
+
+
+def test_configure_train_sends_momentum_and_proximal_mu():
+    s = make("fedprox", proximal_mu=0.05, local_momentum=0.8)
+    grid = Mock()
+    grid.get_node_ids.return_value = [1, 2]
+    msgs = list(s.configure_train(1, _global(0.0), ConfigRecord({"lr": 0.01}), grid))
+    cfg = msgs[0].content["config"]
+    assert cfg["proximal-mu"] == pytest.approx(0.05) and cfg["local-momentum"] == pytest.approx(0.8)
+
+
+def test_fednova_with_equal_steps_matches_fedavg():
+    replies = lambda: [reply(1.0, 600, "A", 1, steps=(100, 100)),  # noqa: E731
+                       reply(5.0, 400, "B", 2, steps=(100, 100))]
+    nova = make("fednova", local_momentum=0.9)
+    nova._global_arrays = _global(0.0)
+    arrays, _ = nova.aggregate_train(1, replies())
+    np.testing.assert_allclose(first_array(arrays), 1.0 * 0.6 + 5.0 * 0.4, rtol=1e-5)
+
+
+def test_fednova_normalizes_by_local_steps():
+    # A trained 4x more steps than B in the opposite direction with the same per-step
+    # strength: FedAvg (equal data) lands at 1.5, FedNova cancels them at 0.
+    replies = lambda: [reply(4.0, 500, "A", 1, steps=(400, 400)),  # noqa: E731
+                       reply(-1.0, 500, "B", 2, steps=(100, 400))]
+    avg, _ = make("fedavg").aggregate_train(1, replies())
+    nova = make("fednova", local_momentum=0.0)
+    nova._global_arrays = _global(0.0)
+    arrays, _ = nova.aggregate_train(1, replies())
+    assert first_array(avg)[0, 0] == pytest.approx(1.5)
+    assert first_array(arrays)[0, 0] == pytest.approx(0.0, abs=1e-6)
+
+
 # --------------------------------------------------------------------------- con BD
 PG = os.getenv("PG_TEST_URL")
 pg = pytest.mark.skipif(not PG, reason="PG_TEST_URL no definido")

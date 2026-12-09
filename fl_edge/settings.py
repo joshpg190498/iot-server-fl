@@ -30,6 +30,8 @@ def as_bool(value: Any) -> bool:
 SETTINGS: Dict[str, Tuple[Any, Callable[[Any], Any], str]] = {
     # Local training
     "local-time-budget-s": (60.0, float, "seconds of local training per round (0 = no limit)"),
+    "local-momentum": (0.9, float, "momentum of local SGD (FedNova uses it to normalize)"),
+    "proximal-mu": (0.01, float, "FedProx proximal term (only strategy fedprox uses it)"),
     # Data
     "num-partitions": (0, int, "data partitions (0 = one per connected node)"),
     "data-source": ("", str, "'partition' or 'local' ('' = decided by FEDSBC_ENV)"),

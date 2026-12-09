@@ -45,7 +45,7 @@ from fl_edge.partitions import (  # partitions assigned by the server
 )
 from fl_edge.records import arrayrecord_to_ndarrays, ndarrays_to_arrayrecord
 from fl_edge.registry.models import try_register_version  # [registro]
-from fl_edge.strategies.registry import get_strategy, is_telemetry_strategy
+from fl_edge.strategies.registry import get_strategy, is_platform_strategy
 from fl_edge.task import (
     build_model,
     evaluate,
@@ -146,8 +146,9 @@ def main(grid: Grid, context: Context) -> None:
         min_train_nodes=min_nodes,
         min_available_nodes=min_nodes,
     )
-    if is_telemetry_strategy(strategy_name):
-        # [telemetría] parámetros de la fórmula: .env del servidor o --run-config
+    if is_platform_strategy(strategy_name):
+        # [telemetría] parámetros de la fórmula y del entrenamiento local: .env del
+        # servidor o --run-config. Las líneas base fuerzan gamma = 0 (registry).
         missing_stress = settings.get(run, "telemetry-missing-hw-stress")
         strategy_cfg.update(
             gamma=gamma,
@@ -161,8 +162,13 @@ def main(grid: Grid, context: Context) -> None:
             persist=settings.get(run, "persist-rounds"),
             calibration_rounds=settings.get(run, "calibration-rounds"),
             reuse_baseline=settings.get(run, "reuse-baseline"),
+            proximal_mu=settings.get(run, "proximal-mu"),
+            local_momentum=settings.get(run, "local-momentum"),
         )
     strategy = get_strategy(strategy_name, **strategy_cfg)
+    # Effective values: baselines force gamma = 0, only fedprox keeps mu (logs and registry)
+    gamma = float(getattr(strategy, "gamma", 0.0))
+    proximal_mu = float(getattr(strategy, "proximal_mu", 0.0))
 
     # 5b) Data source. FEDSBC_ENV on the server decides it for all devices:
     #       dev  -> "partition": each node trains on a slice of a public dataset
@@ -203,7 +209,7 @@ def main(grid: Grid, context: Context) -> None:
 
     print(
         f"[server] estrategia={strategy_name} | rondas={num_rounds} | "
-        f"min_nodes={min_nodes} | dataset={dataset} | gamma={gamma}"
+        f"min_nodes={min_nodes} | dataset={dataset} | gamma={gamma} | mu={proximal_mu}"
     )
     print(f"[server] metricas por ronda -> {csv_path}")
     print("[config] configuración de la corrida (valor y origen):")

@@ -252,6 +252,7 @@ def train_local(
     lr: float = 0.01,
     momentum: float = 0.9,
     time_budget_s: float = 0.0,
+    proximal_mu: float = 0.0,
 ) -> Tuple[int, Dict[str, float]]:
     """Entrena el modelo con los datos locales. Recompila para resetear el momentum.
 
@@ -259,11 +260,18 @@ def train_local(
     ocurra primero (0 = sin presupuesto). Un nodo degradado completa menos pasos en la
     misma ventana: ese déficit de trabajo es el EFECTO que pondera la estrategia.
 
+    FedProx (proximal_mu > 0): the local loss gets the proximal term
+    mu/2 * ||w - w_global||^2 (Li et al., MLSys 2020), with a custom training loop
+    (_train_proximal). proximal_mu = 0 keeps the plain Keras fit.
+
     Devuelve (num_examples, metrics) con metrics incluyendo steps_done y steps_planned.
     """
     import tensorflow as tf
 
     x, y = data
+    if proximal_mu > 0 and len(x) > 0:
+        return _train_proximal(model, x, y, epochs, batch_size, lr, momentum, time_budget_s,
+                               proximal_mu)
     model.compile(
         optimizer=tf.keras.optimizers.SGD(learning_rate=lr, momentum=momentum),
         loss="sparse_categorical_crossentropy",
@@ -282,6 +290,61 @@ def train_local(
         "train_loss": float(loss[-1]),
         "train_accuracy": float(acc[-1]),
         "steps_done": int(budget.steps),
+        "steps_planned": planned_steps(len(x), epochs, batch_size),
+    }
+    return len(x), metrics
+
+
+def _train_proximal(model, x, y, epochs: int, batch_size: int, lr: float, momentum: float,
+                    time_budget_s: float, mu: float) -> Tuple[int, Dict[str, float]]:
+    """Local training of FedProx: same SGD with momentum, loss + mu/2 * ||w - w_global||^2.
+
+    Same contract as the Keras fit path: shuffle every epoch, stop at the time budget,
+    report the steps done and the loss and accuracy of the last epoch.
+    """
+    import tensorflow as tf
+
+    variables = model.trainable_variables
+    global_w = [tf.constant(v.numpy()) for v in variables]  # weights received this round
+    optimizer = tf.keras.optimizers.SGD(learning_rate=lr, momentum=momentum)
+    optimizer.build(variables)  # create the optimizer state before tracing
+    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
+    accuracy = tf.keras.metrics.SparseCategoricalAccuracy()
+    half_mu = tf.constant(0.5 * float(mu), dtype=tf.float32)
+
+    @tf.function
+    def train_step(xb, yb):
+        with tf.GradientTape() as tape:
+            pred = model(xb, training=True)
+            ce = loss_fn(yb, pred)
+            proximal = tf.add_n([tf.reduce_sum(tf.square(v - g)) for v, g in zip(variables, global_w)])
+            loss = ce + half_mu * proximal
+        grads = tape.gradient(loss, variables)
+        optimizer.apply_gradients(zip(grads, variables))
+        accuracy.update_state(yb, pred)
+        return ce
+
+    dataset = tf.data.Dataset.from_tensor_slices((x, y)).shuffle(len(x), reshuffle_each_iteration=True)
+    dataset = dataset.batch(batch_size)
+
+    steps, losses, out_of_time = 0, [], False
+    t0 = time.monotonic()
+    for _ in range(max(1, int(epochs))):
+        accuracy.reset_state()
+        losses = []
+        for xb, yb in dataset:
+            losses.append(float(train_step(xb, yb)))
+            steps += 1
+            if time_budget_s > 0 and time.monotonic() - t0 >= time_budget_s:
+                out_of_time = True
+                break
+        if out_of_time:
+            break
+
+    metrics = {
+        "train_loss": float(np.mean(losses)) if losses else 0.0,
+        "train_accuracy": float(accuracy.result().numpy()),
+        "steps_done": int(steps),
         "steps_planned": planned_steps(len(x), epochs, batch_size),
     }
     return len(x), metrics

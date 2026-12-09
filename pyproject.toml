@@ -39,13 +39,15 @@ batch-size = 32
 learning-rate = 0.01
 round-timeout-seconds = 3600
 min-train-nodes = 2
-strategy = "fedavg"          # 'fedavg' | 'telemetry_weighted' (via registry)
+strategy = "fedavg"          # fedavg | fedprox | fednova | telemetry_weighted | fednova_health (fl_edge/strategies/registry.py)
 dataset = "fashion_mnist"
 seed = 42
 
 # Platform settings: empty here = read from the server .env (FL_<KEY>, see .env.example
 # and fl_edge/settings.py). A value in --run-config still wins for one run.
 local-time-budget-s = ""
+local-momentum = ""
+proximal-mu = ""
 num-partitions = ""
 data-source = ""
 gamma = ""
