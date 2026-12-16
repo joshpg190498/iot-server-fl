@@ -222,3 +222,5 @@ artifacts
 checkpoints
 results
 *.zip
+certs/
+certs.bak-*/
