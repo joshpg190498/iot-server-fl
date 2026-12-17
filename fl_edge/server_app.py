@@ -46,6 +46,7 @@ from fl_edge.partitions import (  # partitions assigned by the server
 from fl_edge.records import arrayrecord_to_ndarrays, ndarrays_to_arrayrecord
 from fl_edge.registry.models import try_register_version  # [registro]
 from fl_edge.strategies.registry import get_strategy, is_platform_strategy
+from fl_edge.tracking import RunTracker, git_commit, versions
 from fl_edge.task import (
     build_model,
     evaluate,
@@ -94,10 +95,12 @@ def main(grid: Grid, context: Context) -> None:
 
     # 4) Evaluacion centralizada: tras cada ronda, sobre train y test.
     def global_evaluate(server_round: int, arrays) -> "MetricRecord":
+        t_eval = time.time()
         set_weights(model, arrayrecord_to_ndarrays(arrays))
         test_loss, test_acc = evaluate(model, testset)
         train_loss, train_acc = evaluate(model, trainset_eval)
         gap = train_acc - test_acc
+        evaluation_s = time.time() - t_eval
 
         metrics_logger.log(
             strategy=strategy_name,
@@ -128,9 +131,27 @@ def main(grid: Grid, context: Context) -> None:
         except Exception as exc:  # noqa: BLE001
             export_note = f"(export fallo: {exc})"
 
-        # [telemetría] precisión del modelo global de la ronda -> ROUND_FL
+        # Round record (ROUND_FL) and run tracking (RUN_FL + MLflow): central metrics,
+        # timings (H5) and per node values of the round
+        info = getattr(strategy, "round_info", {}).get(server_round, {})
+        t_sent = getattr(strategy, "_t_sent", {}).get(server_round)
+        round_s = (time.time() - t_sent) if t_sent else None
+        reached = bool(target_accuracy) and float(test_acc) >= target_accuracy
         if hasattr(strategy, "record_central"):
-            strategy.record_central(server_round, float(test_acc), float(test_loss))
+            strategy.record_central(server_round, float(test_acc), float(test_loss), extra={
+                "train_accuracy": float(train_acc), "train_loss": float(train_loss), "gap": float(gap),
+                "evaluation_s": evaluation_s, "round_duration_s": round_s,
+                "reached_target": reached if server_round >= 1 else None,
+            })
+        tracker.log_round(server_round, {
+            "test_accuracy": float(test_acc), "test_loss": float(test_loss),
+            "train_accuracy": float(train_acc), "train_loss": float(train_loss),
+            "generalization_gap": float(gap), "evaluation_s": evaluation_s,
+            "round_duration_s": round_s, "train_phase_s": info.get("train_phase_s"),
+            "telemetry_query_ms": info.get("telemetry_query_ms"), "health_ms": info.get("health_ms"),
+            "aggregation_ms": info.get("aggregation_ms"), "participants": info.get("participants"),
+            "failures": info.get("failures"),
+        }, getattr(strategy, "last_round", None) if server_round >= 1 else None)
 
         print(
             f"[server] ronda {server_round}  test_acc={test_acc:.4f}  "
@@ -140,6 +161,8 @@ def main(grid: Grid, context: Context) -> None:
         return MetricRecord({"central_loss": test_loss, "central_accuracy": test_acc})
 
     # 5) Estrategia via registry
+    run_id = f"{strategy_name}-{run_label}"
+    target_accuracy = settings.get(run, "target-accuracy")
     strategy_cfg = dict(
         fraction_train=fraction_train,
         fraction_evaluate=0.0,        # M0/M1: solo evaluacion centralizada
@@ -156,7 +179,7 @@ def main(grid: Grid, context: Context) -> None:
             alpha=settings.get(run, "alpha-work"),
             health_overrides={"missing_hw_stress": None if missing_stress < 0 else missing_stress},
             model_name=model_name,
-            run_id=f"{strategy_name}-{run_label}",
+            run_id=run_id,
             telemetry_grace_s=settings.get(run, "telemetry-grace-s"),
             telemetry_max_age_s=settings.get(run, "telemetry-max-age-s"),
             persist=settings.get(run, "persist-rounds"),
@@ -194,6 +217,10 @@ def main(grid: Grid, context: Context) -> None:
         assignment = assign_partitions(node_devices, num_partitions)
         attach_partitions(strategy, assignment, num_partitions)
         print(format_assignment(node_devices, assignment, num_partitions))
+        node_partitions = {dev or f"node{nid}": {"node_id": str(nid), "partition": assignment.get(nid)}
+                           for nid, dev in node_devices.items()}
+    else:
+        node_partitions = {}
 
     # 6) Config de entrenamiento enviada a los clientes
     train_config = ConfigRecord(
@@ -215,15 +242,39 @@ def main(grid: Grid, context: Context) -> None:
     print("[config] configuración de la corrida (valor y origen):")
     print(settings.describe(run))
 
+    # 6b) Run tracking: RUN_FL + MLflow + export to results/<campaign>/<run_id>/
+    effective = {k: run[k] for k in run if k not in settings.SETTINGS}
+    effective.update({k: settings.get(run, k) for k in settings.SETTINGS})
+    effective.update({"gamma": gamma, "proximal-mu": proximal_mu, "fedsbc-env": fedsbc_env,
+                      "data-source": data_source, "model-name": model_name, "run-id": run_id})
+    tracker = RunTracker(run_id, {
+        "campaign": settings.get(run, "campaign"), "block": settings.get(run, "block"),
+        "strategy": strategy_name, "variant": getattr(getattr(strategy, "health_cfg", None), "variant", None),
+        "seed": int(run.get("seed", 0) or 0), "stress_profile": settings.get(run, "stress-profile"),
+        "model_name": model_name, "dataset": dataset, "data_source": data_source,
+        "fedsbc_env": fedsbc_env, "num_rounds": num_rounds, "gamma": gamma,
+        "lambda": settings.get(run, "lambda"), "alpha_work": settings.get(run, "alpha-work"),
+        "proximal_mu": proximal_mu, "local_momentum": settings.get(run, "local-momentum"),
+        "local_time_budget_s": settings.get(run, "local-time-budget-s"),
+        "calibration_rounds": settings.get(run, "calibration-rounds"),
+        "target_accuracy": target_accuracy, "versions": versions(), "git_commit": git_commit(),
+    }, effective, experiment=settings.get(run, "mlflow-experiment"))
+    tracker.start()
+    tracker.set_nodes(node_partitions)
+
     # 7) Ejecutar el aprendizaje federado
-    strategy.start(
-        grid=grid,
-        initial_arrays=initial_arrays,
-        num_rounds=num_rounds,
-        timeout=timeout,
-        train_config=train_config,
-        evaluate_fn=global_evaluate,
-    )
+    try:
+        strategy.start(
+            grid=grid,
+            initial_arrays=initial_arrays,
+            num_rounds=num_rounds,
+            timeout=timeout,
+            train_config=train_config,
+            evaluate_fn=global_evaluate,
+        )
+    except BaseException:
+        tracker.end("failed", extra_files=[csv_path])
+        raise
 
     print("[server] entrenamiento federado completo")
     print(f"[server] curvas de aprendizaje guardadas en {csv_path}")
@@ -231,15 +282,17 @@ def main(grid: Grid, context: Context) -> None:
     # 8) [registro] Registrar el modelo global final como nueva versión
     if not register_model:
         print("[registry] registro desactivado (register-model=false); no se versiona el modelo")
+        tracker.end("completed", extra_files=[csv_path])
         return
     if last["round"] < 1:
         print("[registry] AVISO: no se completó ninguna ronda; no se registra el modelo")
+        tracker.end("failed", extra_files=[csv_path])
         return
     try:
         num_params = int(model.count_params())
     except Exception:  # noqa: BLE001
         num_params = None
-    try_register_version(
+    registered = try_register_version(
         model_name=model_name,
         tflite_path=last["tflite"],
         keras_path=last["keras"],
@@ -254,8 +307,11 @@ def main(grid: Grid, context: Context) -> None:
             "local_epochs": int(run["local-epochs"]),
             "learning_rate": lr,
             "metrics_csv": csv_path,
+            "run_id": run_id,
         },
     )
+    tracker.end("completed", model_version_id=(registered or {}).get("id_model_version"),
+                extra_files=[csv_path])
 
 
 def _as_bool(value) -> bool:

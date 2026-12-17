@@ -9,8 +9,12 @@ entrenamiento de cada nodo con sus métricas de hardware.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import time
+
+import numpy as np
 
 # --- Imports defensivos (la organización de módulos varió entre versiones) ---
 try:
@@ -40,8 +44,24 @@ check_cpu()
 app = ClientApp()
 
 
+def label_stats(y) -> tuple:
+    """Class counts and normalized label entropy (0 = one class, 1 = uniform).
+
+    Saved per node and round: it shows how non-IID each node's data is."""
+    y = np.asarray(y).reshape(-1)
+    if y.size == 0:
+        return {}, 0.0
+    labels, counts = np.unique(y, return_counts=True)
+    p = counts / counts.sum()
+    entropy = float(-(p * np.log(p)).sum())
+    k = len(labels)
+    norm = entropy / math.log(k) if k > 1 else 0.0
+    return {str(int(c)): int(n) for c, n in zip(labels, counts)}, norm
+
+
 @app.train()
 def train(msg: Message, context: Context) -> Message:
+    t_received = time.time()  # client setup time = training start - this
     # Data source, decided by the server (FEDSBC_ENV, see server_app):
     #   "partition": slice of a public dataset (experiments). The partition comes
     #                in the message (fl_edge.partitions); the node config is only
@@ -50,6 +70,7 @@ def train(msg: Message, context: Context) -> Message:
     train_cfg = msg.content["config"]
     data_source = str(train_cfg.get("data-source", "partition"))
     model_name = str(train_cfg.get("model-name", "fashion-cnn"))
+    partition_id = -1  # -1 = the device's own data
     if data_source == "partition":
         if "partition-id" in train_cfg:
             partition_id = int(train_cfg["partition-id"])
@@ -89,6 +110,8 @@ def train(msg: Message, context: Context) -> Message:
     momentum = float(train_cfg.get("local-momentum", 0.9))
     proximal_mu = float(train_cfg.get("proximal-mu", 0.0))
 
+    class_counts, entropy = label_stats(data[1])
+
     # Entrenamiento local, capturando la ventana temporal (para telemetría)
     t_start = time.time()
     n_examples, metrics = train_local(
@@ -111,9 +134,17 @@ def train(msg: Message, context: Context) -> Message:
                     "steps-planned": int(metrics["steps_planned"]),
                     "train_started_unix": t_start,
                     "train_ended_unix": t_end,
+                    # What this client really used (the thesis logs it per round)
+                    "msg_received_unix": t_received,
+                    "momentum-used": momentum,
+                    "proximal-mu-used": proximal_mu,
+                    "time-budget-s-used": time_budget_s,
+                    "partition-id": partition_id,
+                    "label-entropy": entropy,
                 }
             ),
-            "node-info": ConfigRecord({"device-id": device_id}),
+            "node-info": ConfigRecord({"device-id": device_id,
+                                       "class-counts": json.dumps(class_counts)}),
         }
     )
     return Message(content=reply, reply_to=msg)

@@ -42,13 +42,21 @@ services:
         required: false
     environment:
       ARTIFACTS_DIR: /app/artifacts
-      POSTGRES_HOST: host.docker.internal
+      # IT services of iot-server-infra, reached on the internal network "fedsbc"
+      POSTGRES_HOST: postgresql
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      # no usage telemetry from the MLflow client to external hosts
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      DO_NOT_TRACK: "true"
       POSTGRES_PORT: "5432"
       POSTGRES_USER: postgres-sbc-pms
       POSTGRES_PASSWORD: postgres-sbc-pms
       POSTGRES_DB: db_sbc_pms
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - fedsbc
     shm_size: "512m"
 
   supernode-1:
@@ -86,3 +94,8 @@ services:
     volumes:
       - .:/app
     shm_size: "512m"
+
+networks:
+  fedsbc:
+    # Created by iot-server-infra (start it first)
+    external: true

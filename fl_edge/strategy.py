@@ -101,6 +101,10 @@ class TelemetryWeightedFedAvg(FedAvg):
         self.proximal_mu = max(0.0, float(proximal_mu))
         self.local_momentum = float(local_momentum)
         self._global_arrays = None  # global model sent in the current round
+        # Step 5 (campaign): timings and participation of each round, for ROUND_FL and
+        # MLflow (H5 overhead). Filled in aggregate_train, read by the ServerApp.
+        self._t_sent: Dict[int, float] = {}
+        self.round_info: Dict[int, Dict[str, Any]] = {}
 
     @property
     def gamma(self) -> float:
@@ -144,6 +148,7 @@ class TelemetryWeightedFedAvg(FedAvg):
             v = metrics.get(key)
             return float(v) if v is not None else None
 
+        class_counts = info.get("class-counts") if info is not None else None
         return {
             "node_id": str(getattr(msg.metadata, "src_node_id", "") or ""),  # identificador opaco (texto)
             "device_label": device,
@@ -154,6 +159,14 @@ class TelemetryWeightedFedAvg(FedAvg):
             "t_end": num("train_ended_unix"),
             "train_loss": num("train_loss"),
             "train_accuracy": num("train_accuracy"),
+            # Step 5: what the client really used and its timings (older clients: None)
+            "msg_received_unix": num("msg_received_unix"),
+            "momentum_used": num("momentum-used"),
+            "proximal_mu_used": num("proximal-mu-used"),
+            "time_budget_s_used": num("time-budget-s-used"),
+            "partition_id": num("partition-id"),
+            "label_entropy": num("label-entropy"),
+            "class_counts": str(class_counts) if class_counts else None,
         }
 
     def _attach_telemetry(self, rows: List[Dict[str, Any]], conn) -> None:
@@ -251,6 +264,7 @@ class TelemetryWeightedFedAvg(FedAvg):
         """Keep the global model of the round (FedNova needs it) and add the
         local-training settings that every strategy of the family shares."""
         self._global_arrays = arrays
+        self._t_sent[server_round] = time.time()
         config["local-momentum"] = self.local_momentum
         config["proximal-mu"] = self.proximal_mu
         return super().configure_train(server_round, arrays, config, grid)
@@ -268,7 +282,15 @@ class TelemetryWeightedFedAvg(FedAvg):
 
     # --------------------------------------------------------------- agregación
     def aggregate_train(self, server_round: int, replies: Iterable[Any]):
-        valid_replies, _ = self._check_and_log_replies(list(replies), is_train=True)
+        replies = list(replies)
+        t_replies = time.time()
+        valid_replies, error_replies = self._check_and_log_replies(replies, is_train=True)
+        info: Dict[str, Any] = {
+            "participants": len(valid_replies), "failures": len(error_replies),
+            "train_phase_s": (t_replies - self._t_sent[server_round]) if server_round in self._t_sent else None,
+            "telemetry_grace_s": self.telemetry_grace_s,
+        }
+        self.round_info[server_round] = info
         if not valid_replies:
             return None, None
 
@@ -278,7 +300,9 @@ class TelemetryWeightedFedAvg(FedAvg):
         conn = self._connect()
         if conn is not None and self.telemetry_grace_s > 0:
             time.sleep(self.telemetry_grace_s)
+        t0 = time.perf_counter()
         self._attach_telemetry(rows, conn)
+        info["telemetry_query_ms"] = (time.perf_counter() - t0) * 1000
 
         self._load_profiles([r["device_label"] for r in rows if r["device_label"]], conn)
 
@@ -286,7 +310,10 @@ class TelemetryWeightedFedAvg(FedAvg):
         #    (γ = 0, same as FedAvg) and the round feeds the device baseline.
         calibrating = server_round <= self.calibration_rounds
         cfg = replace(self.health_cfg, gamma=0.0) if calibrating else self.health_cfg
+        t0 = time.perf_counter()
         results = compute_weights([self._node_input(r, not calibrating) for r in rows], cfg)
+        info["health_ms"] = (time.perf_counter() - t0) * 1000
+        info["calibration"] = calibrating
         for r, h in zip(rows, results):
             r.update(sig_work=h.work, sig_cpu=h.cpu, sig_freq=h.freq, sig_mem=h.mem,
                      sig_temp=h.temp, hw_stress=h.hw, stress=h.stress, health=h.health,
@@ -299,8 +326,11 @@ class TelemetryWeightedFedAvg(FedAvg):
         # 3) Agregación con los pesos ω_k: FedAvg (promedio ponderado) o FedNova
         #    (actualizaciones normalizadas por pasos), según la clase
         contents = [m.content for m in valid_replies]
+        t0 = time.perf_counter()
         arrays = self._aggregate_arrays(contents, results, rows)
+        info["aggregation_ms"] = (time.perf_counter() - t0) * 1000
         metrics = self.train_metrics_aggr_fn(contents, self.weighted_by_key)
+        self._attach_quality(rows, contents, arrays)
 
         self._log_round(server_round, rows, calibrating)
         self.last_round = rows
@@ -315,7 +345,7 @@ class TelemetryWeightedFedAvg(FedAvg):
                 c = self.health_cfg
                 round_id = upsert_round(conn, model_name=self.model_name, run_id=self.run_id,
                                         server_round=server_round, strategy=self.strategy_name,
-                                        variant=c.variant, gamma=c.gamma, lam=c.lam)
+                                        variant=c.variant, gamma=c.gamma, lam=c.lam, info=info)
                 insert_updates(conn, round_id, rows)
                 conn.commit()
             except Exception as exc:  # noqa: BLE001
@@ -325,8 +355,27 @@ class TelemetryWeightedFedAvg(FedAvg):
             conn.close()
         return arrays, metrics
 
-    def record_central(self, server_round: int, accuracy: float, loss: float) -> None:
-        """Lo llama el ServerApp tras evaluar el modelo global de la ronda."""
+    def _attach_quality(self, rows, contents, new_arrays) -> None:
+        """Norm of each update and its cosine with the aggregated update (quality.py)."""
+        if self._global_arrays is None or new_arrays is None:
+            return
+        try:
+            from fl_edge.aggregation.quality import update_quality
+            from fl_edge.records import arrayrecord_to_ndarrays
+
+            global_w = arrayrecord_to_ndarrays(self._global_arrays)
+            local_ws = [arrayrecord_to_ndarrays(next(iter(c.array_records.values()))) for c in contents]
+            for r, (norm, cos) in zip(rows, update_quality(global_w, local_ws,
+                                                           arrayrecord_to_ndarrays(new_arrays))):
+                r["update_norm"], r["cosine_to_agg"] = norm, cos
+        except Exception as exc:  # noqa: BLE001
+            log(WARNING, "[quality] no se pudo medir la calidad de las actualizaciones (%s)", exc)
+
+    def record_central(self, server_round: int, accuracy: float, loss: float,
+                       extra: Optional[Dict[str, Any]] = None) -> None:
+        """Lo llama el ServerApp tras evaluar el modelo global de la ronda.
+
+        extra: central train metrics and timings of the round (see persistence)."""
         if not self.persist or server_round < 1:
             return
         conn = self._connect()
@@ -336,7 +385,7 @@ class TelemetryWeightedFedAvg(FedAvg):
             from fl_edge.aggregation.persistence import record_central
 
             record_central(conn, model_name=self.model_name, run_id=self.run_id,
-                           server_round=server_round, accuracy=accuracy, loss=loss)
+                           server_round=server_round, accuracy=accuracy, loss=loss, extra=extra)
             conn.commit()
         except Exception as exc:  # noqa: BLE001
             log(WARNING, "[telemetry] no se pudo registrar la evaluación de la ronda %s (%s)", server_round, exc)

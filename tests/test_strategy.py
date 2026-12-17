@@ -221,3 +221,17 @@ def test_end_to_end_with_real_telemetry_and_persistence():
     assert rows[1][4] < rows[0][4] == 1.0
     assert sum(r[5] for r in rows) == pytest.approx(1.0)
     assert rows[0][6] == pytest.approx(0.87) and rows[0][7] == "completed"
+
+
+def test_round_info_and_update_quality_are_recorded():
+    # Step 5: timings for H5 and the quality of each update, without a database
+    s = make(gamma=1.0)
+    s.configure_train(1, ArrayRecord([np.zeros((2, 2), np.float32), np.zeros(1, np.float32)]),
+                      ConfigRecord({}), Mock(get_node_ids=Mock(return_value=[1, 2])))
+    s.aggregate_train(1, [reply(1.0, 500, node_id=1), reply(3.0, 500, node_id=2)])
+    info = s.round_info[1]
+    assert info["participants"] == 2 and info["failures"] == 0
+    assert info["train_phase_s"] is not None and info["health_ms"] >= 0 and info["aggregation_ms"] >= 0
+    a, b = s.last_round
+    assert a["update_norm"] == pytest.approx(np.sqrt(5)) and b["update_norm"] == pytest.approx(3 * np.sqrt(5))
+    assert a["cosine_to_agg"] == pytest.approx(1.0) and b["cosine_to_agg"] == pytest.approx(1.0)

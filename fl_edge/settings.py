@@ -48,6 +48,12 @@ SETTINGS: Dict[str, Tuple[Any, Callable[[Any], Any], str]] = {
     "telemetry-missing-hw-stress": (0.5, float, "hardware stress of a node with no telemetry (-1 = neutral)"),
     # Registry and persistence
     "persist-rounds": (True, as_bool, "save rounds and updates in ROUND_FL / UPDATES_FL"),
+    # Experiment campaign (step 5): labels of the run, set by the campaign runner
+    "campaign": ("", str, "campaign name (results/<campaign>/<run_id>/); '' = adhoc"),
+    "block": ("", str, "block of the campaign design (A, B, C, D...)"),
+    "stress-profile": ("none", str, "induced stress: none | intermittent | persistent"),
+    "target-accuracy": (0.85, float, "test accuracy that counts as converged (H2)"),
+    "mlflow-experiment": ("fedsbc", str, "MLflow experiment name"),
 }
 
 

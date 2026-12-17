@@ -12,6 +12,7 @@ dependencies = [
     "tensorflow-cpu>=2.16,<2.20",   # usar 'tensorflow' si el equipo tiene GPU
     "numpy>=1.26",
     "psycopg[binary]>=3.3.6",
+    "mlflow-skinny>=3.18,<4",       # experiment tracking (server only; clients never import it)
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -59,6 +60,11 @@ telemetry-grace-s = ""
 telemetry-max-age-s = ""
 telemetry-missing-hw-stress = ""
 persist-rounds = ""
+campaign = ""
+block = ""
+stress-profile = ""
+target-accuracy = ""
+mlflow-experiment = ""
 
 [dependency-groups]
 dev = [
