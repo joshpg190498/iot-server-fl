@@ -17,6 +17,8 @@ services:
     build: .
     image: iot-server-fl:local
     container_name: fl-superlink
+    # Comes back by itself after a crash or a reboot of the server (the SBCs reconnect)
+    restart: unless-stopped
     command:
       - uv
       - run
