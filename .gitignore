@@ -224,3 +224,5 @@ results
 *.zip
 certs/
 certs.bak-*/
+# datasets cache (Kaggle downloads, prepared npz)
+/data/

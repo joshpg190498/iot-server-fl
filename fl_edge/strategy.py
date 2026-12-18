@@ -105,6 +105,9 @@ class TelemetryWeightedFedAvg(FedAvg):
         # MLflow (H5 overhead). Filled in aggregate_train, read by the ServerApp.
         self._t_sent: Dict[int, float] = {}
         self.round_info: Dict[int, Dict[str, Any]] = {}
+        # Leave-one-out quality (step A3): the ServerApp sets a function
+        # arrays -> (loss, accuracy) on its validation set. None = disabled.
+        self.loo_fn = None
 
     @property
     def gamma(self) -> float:
@@ -265,6 +268,7 @@ class TelemetryWeightedFedAvg(FedAvg):
         local-training settings that every strategy of the family shares."""
         self._global_arrays = arrays
         self._t_sent[server_round] = time.time()
+        config["server-round"] = int(server_round)   # client seeds its batch order with it
         config["local-momentum"] = self.local_momentum
         config["proximal-mu"] = self.proximal_mu
         return super().configure_train(server_round, arrays, config, grid)
@@ -331,6 +335,7 @@ class TelemetryWeightedFedAvg(FedAvg):
         info["aggregation_ms"] = (time.perf_counter() - t0) * 1000
         metrics = self.train_metrics_aggr_fn(contents, self.weighted_by_key)
         self._attach_quality(rows, contents, arrays)
+        self._attach_loo(rows, contents, results, arrays, info)
 
         self._log_round(server_round, rows, calibrating)
         self.last_round = rows
@@ -354,6 +359,29 @@ class TelemetryWeightedFedAvg(FedAvg):
         if conn is not None:
             conn.close()
         return arrays, metrics
+
+    def _attach_loo(self, rows, contents, results, new_arrays, info) -> None:
+        """Leave-one-out: aggregate again without node k (same rule and weights for the
+        rest) and evaluate on the server validation set.
+            loo_delta_loss_k = loss(without k) - loss(all)   > 0: node k helped
+            loo_delta_acc_k  = acc(all) - acc(without k)     > 0: node k helped
+        Objective measure of each update's contribution, to correlate with its health."""
+        if self.loo_fn is None or new_arrays is None or len(rows) < 2:
+            return
+        t0 = time.perf_counter()
+        try:
+            base_loss, base_acc = self.loo_fn(new_arrays)
+            for k, r in enumerate(rows):
+                keep = [i for i in range(len(rows)) if i != k]
+                arrays_k = self._aggregate_arrays([contents[i] for i in keep], [results[i] for i in keep],
+                                                  [rows[i] for i in keep])
+                loss_k, acc_k = self.loo_fn(arrays_k)
+                r["loo_delta_loss"] = float(loss_k - base_loss)
+                r["loo_delta_acc"] = float(base_acc - acc_k)
+            info["val_loss"], info["val_accuracy"] = float(base_loss), float(base_acc)
+        except Exception as exc:  # noqa: BLE001
+            log(WARNING, "[quality] leave-one-out no disponible en esta ronda (%s)", exc)
+        info["loo_ms"] = (time.perf_counter() - t0) * 1000
 
     def _attach_quality(self, rows, contents, new_arrays) -> None:
         """Norm of each update and its cosine with the aggregated update (quality.py)."""

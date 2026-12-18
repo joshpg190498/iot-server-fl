@@ -50,6 +50,8 @@ SETTINGS: Dict[str, Tuple[Any, Callable[[Any], Any], str]] = {
     "persist-rounds": (True, as_bool, "save rounds and updates in ROUND_FL / UPDATES_FL"),
     # Experiment campaign (step 5): labels of the run, set by the campaign runner
     "campaign": ("", str, "campaign name (results/<campaign>/<run_id>/); '' = adhoc"),
+    "dirichlet-alpha": (0.5, float, "non-IID level of the partitions (Dirichlet alpha); 0 = IID"),
+    "leave-one-out": (True, as_bool, "measure each update on the server validation set"),
     "block": ("", str, "block of the campaign design (A, B, C, D...)"),
     "stress-profile": ("none", str, "induced stress: none | intermittent | persistent"),
     "target-accuracy": (0.85, float, "test accuracy that counts as converged (H2)"),

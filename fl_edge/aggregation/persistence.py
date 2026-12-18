@@ -21,7 +21,9 @@ def _model_id(cur, model_name: str) -> int:
 
 
 ROUND_INFO_COLS = ["CALIBRATION", "PARTICIPANTS", "FAILURES", "TRAIN_PHASE_S", "TELEMETRY_GRACE_S",
-                   "TELEMETRY_QUERY_MS", "HEALTH_MS", "AGGREGATION_MS"]
+                   "TELEMETRY_QUERY_MS", "HEALTH_MS", "AGGREGATION_MS",
+                   # 011: leave-one-out on the server validation set
+                   "VAL_LOSS", "VAL_ACCURACY", "LOO_MS"]
 
 
 def upsert_round(conn, *, model_name: str, run_id: str, server_round: int, strategy: str,
@@ -53,7 +55,7 @@ def insert_updates(conn, round_id: int, rows: Iterable[Dict[str, Any]]) -> None:
             "SIG_MEM", "SIG_TEMP", "HW_STRESS", "STRESS", "HEALTH_WEIGHT", "AGGREGATION_WEIGHT",
             "EXPECTED_STEPS", "CALIBRATION", "TELEMETRY_SOURCE",
             # 010: update quality, what the client used, client timings
-            "UPDATE_NORM", "COSINE_TO_AGG", "PARTITION_ID", "LABEL_ENTROPY", "CLASS_COUNTS",
+            "UPDATE_NORM", "COSINE_TO_AGG", "LOO_DELTA_LOSS", "LOO_DELTA_ACC", "PARTITION_ID", "LABEL_ENTROPY", "CLASS_COUNTS",
             "MOMENTUM_USED", "PROXIMAL_MU_USED", "TIME_BUDGET_S_USED", "CLIENT_RECEIVED_UTC",
             "CLIENT_SETUP_S", "STRESS_PROFILE"]
     updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols[2:])
@@ -78,6 +80,7 @@ def insert_updates(conn, round_id: int, rows: Iterable[Dict[str, Any]]) -> None:
                               r.get("expected_steps"), bool(r.get("calibration", False)),
                               r.get("telemetry_source"),
                               r.get("update_norm"), r.get("cosine_to_agg"),
+                              r.get("loo_delta_loss"), r.get("loo_delta_acc"),
                               _int(r.get("partition_id")), r.get("label_entropy"),
                               r.get("class_counts"), r.get("momentum_used"),
                               r.get("proximal_mu_used"), r.get("time_budget_s_used"),

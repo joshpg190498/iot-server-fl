@@ -96,12 +96,15 @@ def discover_nodes(grid, min_nodes: int, timeout_s: float, poll_s: float = 2.0) 
     return node_devices
 
 
-def attach_partitions(strategy, assignment: Dict[int, int], num_partitions: int) -> None:
+def attach_partitions(strategy, assignment: Dict[int, int], num_partitions: int,
+                      extra: Optional[Dict[int, Dict]] = None) -> None:
     """Make strategy.configure_train add the partition of each node to its message.
 
     Works with any Flower strategy (FedAvg, the telemetry strategy, FedNova...):
     it wraps the configure_train of this instance. Each message gets its own
     config record, because the strategy builds all messages with the same one.
+    extra: optional {node_id: {key: value}} added only to that node's config
+    (served datasets: data-key and data-sha256 of its partition file).
     """
     from flwr.app import ConfigRecord, Message, RecordDict
 
@@ -124,6 +127,8 @@ def attach_partitions(strategy, assignment: Dict[int, int], num_partitions: int)
             node_config = ConfigRecord(dict(msg.content[config_key]))
             node_config["partition-id"] = part
             node_config["num-partitions"] = num_partitions
+            for key, value in (extra or {}).get(node_id, {}).items():
+                node_config[key] = value
             out.append(
                 Message(
                     content=RecordDict(

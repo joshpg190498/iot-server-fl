@@ -48,11 +48,14 @@ from fl_edge.registry.models import try_register_version  # [registro]
 from fl_edge.strategies.registry import get_strategy, is_platform_strategy
 from fl_edge.tracking import RunTracker, git_commit, versions
 from fl_edge.task import (
+    DATASET_META,
     build_model,
     evaluate,
     export_tflite,
     load_centralized_testset,
     load_centralized_trainset,
+    is_served,
+    load_validation_set,
     save_keras,
     set_weights,
 )
@@ -80,13 +83,31 @@ def main(grid: Grid, context: Context) -> None:
     # [registro] estado de la última ronda (para registrar el modelo final)
     last = {"round": 0, "tflite": None, "keras": None, "metrics": {}}
 
-    # 1) Modelo global inicial -> ArrayRecord inicial
+    # 1) Modelo global inicial -> ArrayRecord inicial. The run seed fixes the initial
+    #    weights: every strategy with the same seed starts from the same model.
+    seed = int(run.get("seed", 0) or 0)
+    alpha = float(settings.get(run, "dirichlet-alpha"))
+    import tensorflow as tf
+
+    tf.keras.utils.set_random_seed(seed)
     model = build_model(dataset, lr=lr)
     initial_arrays = ndarrays_to_arrayrecord(model.get_weights())
 
     # 2) Conjuntos para evaluacion centralizada por ronda
     testset = load_centralized_testset(dataset)
     trainset_eval = load_centralized_trainset(dataset, max_samples=5000)
+    # Server validation set for the leave-one-out quality of each update (A3). A
+    # separate model instance, so it never touches the global model of the round.
+    loo_fn = None
+    if settings.get(run, "leave-one-out"):
+        valset = load_validation_set(dataset)
+        loo_model = build_model(dataset, lr=lr)
+
+        def _loo(arrays):
+            set_weights(loo_model, arrayrecord_to_ndarrays(arrays))
+            return evaluate(loo_model, valset)
+
+        loo_fn = _loo
 
     # 3) Logger de metricas por ronda (curvas de aprendizaje + sobreajuste)
     run_label = time.strftime("%Y%m%d-%H%M%S")
@@ -189,6 +210,7 @@ def main(grid: Grid, context: Context) -> None:
             local_momentum=settings.get(run, "local-momentum"),
         )
     strategy = get_strategy(strategy_name, **strategy_cfg)
+    strategy.loo_fn = loo_fn
     # Effective values: baselines force gamma = 0, only fedprox keeps mu (logs and registry)
     gamma = float(getattr(strategy, "gamma", 0.0))
     proximal_mu = float(getattr(strategy, "proximal_mu", 0.0))
@@ -215,10 +237,27 @@ def main(grid: Grid, context: Context) -> None:
         node_devices = discover_nodes(grid, min_nodes=min_nodes, timeout_s=timeout)
         num_partitions = settings.get(run, "num-partitions") or len(node_devices)
         assignment = assign_partitions(node_devices, num_partitions)
-        attach_partitions(strategy, assignment, num_partitions)
-        print(format_assignment(node_devices, assignment, num_partitions))
         node_partitions = {dev or f"node{nid}": {"node_id": str(nid), "partition": assignment.get(nid)}
                            for nid, dev in node_devices.items()}
+        extra = None
+        if is_served(dataset):
+            # Served dataset (Kaggle, prepared in S3): the server makes this run's
+            # Dirichlet split with the run seed and uploads one file per device; each
+            # device downloads ONLY its own file through the artifact gateway (OT/IT).
+            from fl_edge.datasets.partition import make_run_partitions
+
+            ordered = sorted(assignment, key=assignment.get)
+            devices = [node_devices.get(nid) or f"node{nid}" for nid in ordered]
+            x_tr, y_tr = load_centralized_trainset(dataset, max_samples=0)
+            parts = make_run_partitions(x_tr, y_tr, devices, alpha, seed, run_id,
+                                        num_classes=DATASET_META[dataset]["classes"])
+            extra = {nid: {"data-key": parts[dev]["key"], "data-sha256": parts[dev]["sha256"]}
+                     for nid, dev in zip(ordered, devices)}
+            for dev, p in parts.items():
+                node_partitions.setdefault(dev, {}).update(p)
+                print(f"[data]   {dev}: {p['samples']} muestras, clases {p['class_counts']}")
+        attach_partitions(strategy, assignment, num_partitions, extra=extra)
+        print(format_assignment(node_devices, assignment, num_partitions))
     else:
         node_partitions = {}
 
@@ -231,6 +270,10 @@ def main(grid: Grid, context: Context) -> None:
             "data-source": data_source,
             "model-name": model_name,
             "local-time-budget-s": settings.get(run, "local-time-budget-s"),
+            # Seeds (paired runs): fixes the client batch order and the Dirichlet split
+            # of keras datasets; served datasets are already split by the server
+            "seed": seed,
+            "dirichlet-alpha": alpha,
         }
     )
 
@@ -258,6 +301,7 @@ def main(grid: Grid, context: Context) -> None:
         "local_time_budget_s": settings.get(run, "local-time-budget-s"),
         "calibration_rounds": settings.get(run, "calibration-rounds"),
         "target_accuracy": target_accuracy, "versions": versions(), "git_commit": git_commit(),
+        "dirichlet_alpha": alpha, **_dataset_info(dataset),
     }, effective, experiment=settings.get(run, "mlflow-experiment"))
     tracker.start()
     tracker.set_nodes(node_partitions)
@@ -275,6 +319,16 @@ def main(grid: Grid, context: Context) -> None:
     except BaseException:
         tracker.end("failed", extra_files=[csv_path])
         raise
+
+    # A run where no node delivered an update did not train anything: never register
+    # that model or count the run as completed (it would pollute the campaign results)
+    trained_rounds = sum(1 for i in getattr(strategy, "round_info", {}).values()
+                         if (i.get("participants") or 0) > 0)
+    if hasattr(strategy, "round_info") and trained_rounds == 0:
+        print("[server] ERROR: ningún nodo entregó actualizaciones en ninguna ronda; "
+              "la corrida se marca como fallida y no se registra el modelo")
+        tracker.end("failed", extra_files=[csv_path])
+        return
 
     print("[server] entrenamiento federado completo")
     print(f"[server] curvas de aprendizaje guardadas en {csv_path}")
@@ -312,6 +366,17 @@ def main(grid: Grid, context: Context) -> None:
     )
     tracker.end("completed", model_version_id=(registered or {}).get("id_model_version"),
                 extra_files=[csv_path])
+
+
+def _dataset_info(dataset: str) -> dict:
+    """Provenance of a served dataset (Kaggle handle, files sha256, split) for RUN_FL."""
+    if not is_served(dataset):
+        return {"dataset_version": "keras"}
+    from fl_edge.datasets.registry import load
+
+    meta = load(dataset).meta
+    return {"dataset_version": meta.get("version"),
+            "dataset_source": {k: meta.get(k) for k in ("source", "split", "sha256", "citation", "license")}}
 
 
 def _as_bool(value) -> bool:

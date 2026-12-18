@@ -235,3 +235,29 @@ def test_round_info_and_update_quality_are_recorded():
     a, b = s.last_round
     assert a["update_norm"] == pytest.approx(np.sqrt(5)) and b["update_norm"] == pytest.approx(3 * np.sqrt(5))
     assert a["cosine_to_agg"] == pytest.approx(1.0) and b["cosine_to_agg"] == pytest.approx(1.0)
+
+
+def test_leave_one_out_measures_each_update_contribution():
+    # Step A3: "validation loss" = distance of the aggregated value to 1.0. Node 1 sends
+    # 1.0 (helps), node 2 sends 3.0 (hurts): removing node 2 lowers the loss.
+    s = make(gamma=0.0)
+
+    def loo(arrays):
+        v = float(first_array(arrays).mean())
+        return abs(v - 1.0), 1.0 - min(abs(v - 1.0), 1.0)
+
+    s.loo_fn = loo
+    s.configure_train(1, _global(0.0), ConfigRecord({}), Mock(get_node_ids=Mock(return_value=[1, 2, 3])))
+    s.aggregate_train(1, [reply(1.0, 500, node_id=1), reply(1.0, 500, node_id=2), reply(3.0, 500, node_id=3)])
+    good, _, bad = s.last_round
+    assert good["loo_delta_loss"] > 0 and bad["loo_delta_loss"] < 0
+    assert bad["loo_delta_loss"] == pytest.approx(0.0 - 2 / 3)   # without it: exactly 1.0
+    info = s.round_info[1]
+    assert info["val_loss"] == pytest.approx(2 / 3) and info["loo_ms"] >= 0
+
+
+def test_configure_train_sends_server_round_for_client_seeds():
+    s = make()
+    msgs = list(s.configure_train(4, _global(0.0), ConfigRecord({"seed": 7}),
+                                  Mock(get_node_ids=Mock(return_value=[1, 2]))))
+    assert all(int(m.content["config"]["server-round"]) == 4 for m in msgs)

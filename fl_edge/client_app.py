@@ -94,10 +94,24 @@ def train(msg: Message, context: Context) -> Message:
 
     # Training data of this node. If a device has no local data, the error goes
     # back to the server as a failed reply and the node is left out of the round.
+    # Seeds: the run seed fixes the partition and, with the round and the partition,
+    # the batch order of this node (paired comparison between strategies)
+    run_seed = int(train_cfg.get("seed", 42))
+    server_round = int(train_cfg.get("server-round", 0))
+    alpha = float(train_cfg.get("dirichlet-alpha", 0.0))
     if data_source == "local":
         data = load_local_data(os.environ.get("MODELS_DIR", "/opt/fedsbc/models"), model_name, dataset)
+    elif "data-key" in train_cfg:
+        # Served dataset (HAR, ...): this node's partition, made by the server for this
+        # run, downloaded through the artifact gateway with the device certificate
+        from fl_edge.fetch import fetch_dataset
+
+        path = fetch_dataset(str(train_cfg["data-key"]), str(train_cfg["data-sha256"]))
+        with np.load(path) as npz:
+            data = (npz["x"].astype("float32"), npz["y"].astype("int64"))
     else:
-        data = load_partition(partition_id, num_partitions, dataset=dataset)
+        data = load_partition(partition_id, num_partitions, dataset=dataset,
+                              alpha=alpha if alpha > 0 else None, seed=run_seed)
 
     # Modelo con los pesos globales entrantes
     model = build_model(dataset, lr=lr)
@@ -117,6 +131,7 @@ def train(msg: Message, context: Context) -> Message:
     n_examples, metrics = train_local(
         model, data, epochs=local_epochs, batch_size=batch_size, lr=lr,
         momentum=momentum, time_budget_s=time_budget_s, proximal_mu=proximal_mu,
+        seed=run_seed * 100003 + server_round * 101 + max(partition_id, 0),
     )
     t_end = time.time()
 

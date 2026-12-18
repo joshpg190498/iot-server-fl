@@ -42,6 +42,9 @@ services:
         required: false
     environment:
       ARTIFACTS_DIR: /app/artifacts
+      # Prepared datasets (Kaggle) cached here; ./data/cache on the host (not in git).
+      # S3_* (Garage of iot-server-infra) and KAGGLE_API_TOKEN come from .env
+      FEDSBC_DATA_CACHE: /app/data/cache
       # IT services of iot-server-infra, reached on the internal network "fedsbc"
       POSTGRES_HOST: postgresql
       MLFLOW_TRACKING_URI: http://mlflow:5000

@@ -152,9 +152,10 @@ class RunTracker:
             """INSERT INTO RUN_FL (RUN_ID, CAMPAIGN, BLOCK, STRATEGY, VARIANT, SEED, STRESS_PROFILE,
                    MODEL_NAME, DATASET, DATA_SOURCE, FEDSBC_ENV, NUM_ROUNDS, GAMMA, LAMBDA,
                    ALPHA_WORK, PROXIMAL_MU, LOCAL_MOMENTUM, LOCAL_TIME_BUDGET_S, CALIBRATION_ROUNDS,
-                   TARGET_ACCURACY, CONFIG, VERSIONS, GIT_COMMIT, STATUS)
+                   TARGET_ACCURACY, CONFIG, VERSIONS, GIT_COMMIT, DIRICHLET_ALPHA, DATASET_VERSION,
+                   DATASET_SOURCE, STATUS)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                       %s, %s, %s, %s, 'running')
+                       %s, %s, %s, %s, %s, %s, %s, 'running')
                ON CONFLICT (RUN_ID) DO NOTHING""",
             (self.run_id, i.get("campaign") or None, i.get("block") or None, i.get("strategy"),
              i.get("variant"), i.get("seed"), i.get("stress_profile"), i.get("model_name"),
@@ -162,7 +163,9 @@ class RunTracker:
              i.get("gamma"), i.get("lambda"), i.get("alpha_work"), i.get("proximal_mu"),
              i.get("local_momentum"), i.get("local_time_budget_s"), i.get("calibration_rounds"),
              i.get("target_accuracy"), json.dumps(self.config, default=str),
-             json.dumps(i.get("versions") or {}), i.get("git_commit") or None))
+             json.dumps(i.get("versions") or {}), i.get("git_commit") or None,
+             i.get("dirichlet_alpha"), i.get("dataset_version"),
+             json.dumps(i["dataset_source"], default=str) if i.get("dataset_source") else None))
 
         if not self._mlflow_ready():
             return
@@ -179,6 +182,7 @@ class RunTracker:
                 "strategy": i.get("strategy"), "seed": i.get("seed"),
                 "stress_profile": i.get("stress_profile"), "model_name": i.get("model_name"),
                 "dataset": i.get("dataset"), "fedsbc_env": i.get("fedsbc_env"),
+                "dirichlet_alpha": i.get("dirichlet_alpha"),
                 "git_commit": i.get("git_commit"),
             }.items() if v not in (None, "")}
             run = client.create_run(exp_id, run_name=self.run_id, tags=tags)
@@ -217,7 +221,8 @@ class RunTracker:
             for r in node_rows or []:
                 dev = r.get("device_label") or f"node{r.get('node_id')}"
                 for key in ("weight_share", "health", "stress", "steps_done", "update_norm",
-                            "cosine_to_agg", "freq_ratio", "temp_max", "cpu_psi"):
+                            "cosine_to_agg", "loo_delta_loss", "loo_delta_acc", "freq_ratio",
+                            "temp_max", "cpu_psi"):
                     if r.get(key) is not None:
                         items.append(Metric(f"node/{dev}/{key}", float(r[key]), now, server_round))
             for start in range(0, len(items), 900):

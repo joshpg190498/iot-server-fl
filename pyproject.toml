@@ -13,6 +13,8 @@ dependencies = [
     "numpy>=1.26",
     "psycopg[binary]>=3.3.6",
     "mlflow-skinny>=3.18,<4",       # experiment tracking (server only; clients never import it)
+    "boto3>=1.35",                  # S3 API (server only): datasets, partitions, artifacts
+    "kagglehub>=1.0,<2",            # Kaggle datasets and models (server only, IT side)
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -41,7 +43,8 @@ learning-rate = 0.01
 round-timeout-seconds = 3600
 min-train-nodes = 2
 strategy = "fedavg"          # fedavg | fedprox | fednova | telemetry_weighted | fednova_health (fl_edge/strategies/registry.py)
-dataset = "fashion_mnist"
+dataset = "fashion_mnist"   # fashion_mnist | mnist | cifar10 (keras) | har (Kaggle, prepared on the server)
+model-name = "fashion-cnn"  # name in the model registry (use har-mlp with dataset har)
 seed = 42
 
 # Platform settings: empty here = read from the server .env (FL_<KEY>, see .env.example
@@ -61,6 +64,8 @@ telemetry-max-age-s = ""
 telemetry-missing-hw-stress = ""
 persist-rounds = ""
 campaign = ""
+dirichlet-alpha = ""
+leave-one-out = ""
 block = ""
 stress-profile = ""
 target-accuracy = ""

@@ -24,7 +24,17 @@ DATASET_META: Dict[str, Dict] = {
     "fashion_mnist": {"shape": (28, 28, 1), "classes": 10},
     "mnist": {"shape": (28, 28, 1), "classes": 10},
     "cifar10": {"shape": (32, 32, 3), "classes": 10},
+    # Served datasets (prepared on the server from Kaggle, fl_edge.datasets): sensor
+    # features, so the model is an MLP. The devices get their partition through the
+    # artifact gateway, never from the internet.
+    "har": {"shape": (561,), "classes": 6},
 }
+
+
+def is_served(dataset: str) -> bool:
+    from fl_edge.datasets.registry import is_served as _served
+
+    return _served(dataset)
 
 
 # ---------------------------------------------------------------------------
@@ -32,6 +42,12 @@ DATASET_META: Dict[str, Dict] = {
 # ---------------------------------------------------------------------------
 def _load_raw(dataset: str) -> Tuple[Dataset, Dataset]:
     """Carga y normaliza un dataset de keras. Devuelve (train, test)."""
+    if is_served(dataset):  # server side only: prepared dataset in S3 / local cache
+        from fl_edge.datasets.registry import load
+
+        b = load(dataset)
+        return (b.train[0], b.train[1]), (b.test[0], b.test[1])
+
     import tensorflow as tf
 
     if dataset == "fashion_mnist":
@@ -157,6 +173,20 @@ def load_centralized_testset(dataset: str = "fashion_mnist") -> Dataset:
     return x_te, y_te
 
 
+def load_validation_set(dataset: str = "fashion_mnist", max_samples: int = 2000) -> Dataset:
+    """Server-only set for the leave-one-out quality of each update.
+
+    Served datasets: the validation persons (never trained on, never in the test).
+    Keras datasets: the first max_samples of the test set (documented limitation)."""
+    if is_served(dataset):
+        from fl_edge.datasets.registry import load
+
+        b = load(dataset)
+        return b.val[0], b.val[1]
+    _, (x_te, y_te) = _load_raw(dataset)
+    return x_te[:max_samples], y_te[:max_samples]
+
+
 def load_centralized_trainset(
     dataset: str = "fashion_mnist", max_samples: int = 5000, seed: int = 42
 ) -> Dataset:
@@ -175,11 +205,30 @@ def load_centralized_trainset(
 # Modelo
 # ---------------------------------------------------------------------------
 def build_model(dataset: str = "fashion_mnist", lr: float = 0.01, momentum: float = 0.9):
-    """CNN pequeña, adecuada para correr en un SBC. Se compila con SGD."""
+    """CNN pequeña, adecuada para correr en un SBC. Se compila con SGD.
+
+    Datasets of feature vectors (1-D input, e.g. HAR with 561 features) get a small
+    MLP 561 -> 128 -> 64 -> classes (~80 k parameters)."""
     import tensorflow as tf
     from tensorflow.keras import layers, models
 
     meta = DATASET_META[dataset]
+    if len(meta["shape"]) == 1:
+        model = models.Sequential(
+            [
+                layers.Input(shape=meta["shape"]),
+                layers.Dense(128, activation="relu"),
+                layers.Dense(64, activation="relu"),
+                layers.Dense(meta["classes"], activation="softmax"),
+            ],
+            name=f"{dataset}_mlp",
+        )
+        model.compile(
+            optimizer=tf.keras.optimizers.SGD(learning_rate=lr, momentum=momentum),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+        return model
     model = models.Sequential(
         [
             layers.Input(shape=meta["shape"]),
@@ -253,6 +302,7 @@ def train_local(
     momentum: float = 0.9,
     time_budget_s: float = 0.0,
     proximal_mu: float = 0.0,
+    seed: int | None = None,
 ) -> Tuple[int, Dict[str, float]]:
     """Entrena el modelo con los datos locales. Recompila para resetear el momentum.
 
@@ -268,7 +318,15 @@ def train_local(
     """
     import tensorflow as tf
 
+    if seed is not None:
+        # Same batch order for every strategy with the same run seed (paired runs)
+        tf.keras.utils.set_random_seed(int(seed))
     x, y = data
+    if seed is not None and len(x) > 1:
+        # Explicit sample order from the seed (Keras' own shuffle did not follow the
+        # global seed in tests): same seed -> same batches, other seed -> other batches
+        order = np.random.default_rng(int(seed)).permutation(len(x))
+        x, y = x[order], y[order]
     if proximal_mu > 0 and len(x) > 0:
         return _train_proximal(model, x, y, epochs, batch_size, lr, momentum, time_budget_s,
                                proximal_mu)

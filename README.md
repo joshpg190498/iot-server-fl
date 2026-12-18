@@ -82,3 +82,30 @@ docker compose build && docker compose up      # debe imprimir la versión de Fl
 > `configure_train`/`aggregate_train`). Algunas firmas dependen de la versión
 > instalada, así que comparte la versión de Flower que reporte el contenedor para
 > afinar los pasos 3 y 4.
+
+## Datasets de experimentación (Kaggle) — paso A3
+
+Los datasets se descargan **una sola vez en el servidor** (zona IT) desde Kaggle, se
+dividen por persona y se guardan en S3 (`fedsbc-datasets/<nombre>/<versión>/`). Los
+dispositivos nunca acceden a Kaggle ni a S3: en cada corrida el servidor hace la
+partición Dirichlet con la semilla de la corrida, sube un archivo por dispositivo
+(`runs/<run_id>/<DEVICE>/train.npz`) y cada SBC descarga **solo el suyo** por la
+pasarela de artefactos (mTLS, puerto 8443), verificando el sha256.
+
+| Dataset | Kaggle | Modelo | División |
+|---|---|---|---|
+| `har` | [uciml/human-activity-recognition-with-smartphones](https://www.kaggle.com/datasets/uciml/human-activity-recognition-with-smartphones) | MLP 561→128→64→6 (~80 k parámetros) | test oficial (9 personas) intacto; 3 personas del train oficial como validación (semilla fija); 18 personas para entrenar |
+
+Preparar (una vez, en cmd):
+
+```cmd
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.datasets.prepare har
+```
+
+Sin internet en el servidor: descarga el zip desde la página de Kaggle y pásalo con
+`--source /app/data/archive.zip`. Si Kaggle pide autenticación, define
+`KAGGLE_API_TOKEN` en `.env` (kaggle.com › Settings › API).
+
+Ajustes nuevos (`.env` o `--run-config`): `FL_DIRICHLET_ALPHA` (0 = IID) y
+`FL_LEAVE_ONE_OUT` (calidad de cada actualización en el conjunto de validación del
+servidor: `LOO_DELTA_LOSS` / `LOO_DELTA_ACC` en `UPDATES_FL`).
