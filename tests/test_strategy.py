@@ -194,6 +194,17 @@ def test_end_to_end_with_real_telemetry_and_persistence():
     with psycopg.connect(PG) as conn:
         _seed_telemetry(conn, "TEST-HEALTHY", t0, 60, cpu_psi_pct=0.0, freq=1.0, temp=55)
         _seed_telemetry(conn, "TEST-STRESSED", t0, 60, cpu_psi_pct=90.0, freq=1.0, temp=62)
+        # A4: inference workload (ground truth). STRESSED is in a peak for 2/3 of the window
+        if conn.execute("SELECT to_regclass('public.workload')").fetchone()[0]:
+            conn.execute("DELETE FROM WORKLOAD WHERE ID_DEVICE IN ('TEST-HEALTHY', 'TEST-STRESSED')")
+            for i in range(12):
+                ts = t0 + timedelta(seconds=5 * i)
+                conn.execute("INSERT INTO WORKLOAD (ID_DEVICE, PROFILE, PHASE, TARGET_PCT, CPU_PCT, COLLECTED_AT_UTC) "
+                             "VALUES ('TEST-HEALTHY', 'cycle', 'base', 25, 24, %s)", (ts,))
+                peak = i >= 4
+                conn.execute("INSERT INTO WORKLOAD (ID_DEVICE, PROFILE, PHASE, TARGET_PCT, CPU_PCT, COLLECTED_AT_UTC) "
+                             "VALUES ('TEST-STRESSED', 'cycle', %s, %s, %s, %s)",
+                             ("peak" if peak else "base", 80 if peak else 25, 79 if peak else 25, ts))
 
     run_id = f"pytest-{time.time():.0f}"
     s = make(gamma=1.0, db_url=PG, persist=True, run_id=run_id, model_name="itest-strategy")
@@ -207,6 +218,9 @@ def test_end_to_end_with_real_telemetry_and_persistence():
     assert healthy["cpu_psi"] == pytest.approx(0.0, abs=0.5)
     assert stressed["samples"] >= 12 and stressed["temp_max"] == 62
     assert stressed["weight_share"] < healthy["weight_share"]
+    if "workload_peak_frac" in stressed and stressed["workload_peak_frac"] is not None:
+        assert stressed["stress_profile"] == "peak" and healthy["stress_profile"] == "base"
+        assert stressed["workload_peak_frac"] == pytest.approx(8 / 12, abs=0.1)
     s.record_central(1, 0.87, 0.35)
 
     with psycopg.connect(PG) as conn:

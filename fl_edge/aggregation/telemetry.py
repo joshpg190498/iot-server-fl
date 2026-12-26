@@ -99,6 +99,45 @@ def window_signals(conn, device: str, t_start_unix: float, t_end_unix: float) ->
     return out
 
 
+def workload_window(conn, device: str, t_start_unix: float, t_end_unix: float) -> Dict[str, Any]:
+    """Workload of the device's inference service during the training window (A4).
+
+    Ground truth for the analysis (was there a demand peak while it trained?), read
+    from WORKLOAD. It is NEVER used by the health formula. Label in stress_profile:
+      none   no workload data (service not installed, e.g. production devices)
+      base   only base demand            peak   at least half of the window in a peak
+      mixed  part of the window in a peak  fixed  steps / fixed / off profiles
+    """
+    t0, t1 = utc_naive(t_start_unix), utc_naive(t_end_unix)
+    out: Dict[str, Any] = {"workload_target_pct": None, "workload_cpu_pct": None,
+                           "workload_peak_frac": None, "stress_profile": "none"}
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.workload')")
+        if cur.fetchone()[0] is None:      # database without migration 012
+            return out
+        cur.execute("""SELECT AVG(TARGET_PCT), AVG(CPU_PCT),
+                              AVG(CASE WHEN PHASE = 'peak' THEN 1.0 ELSE 0.0 END),
+                              SUM(CASE WHEN PHASE = 'base' THEN 1 ELSE 0 END), COUNT(*)
+                       FROM WORKLOAD WHERE ID_DEVICE = %s AND COLLECTED_AT_UTC BETWEEN %s AND %s""",
+                    (device, t0, t1))
+        target, cpu, peak_frac, n_base, n = cur.fetchone()
+    if not n:
+        return out
+    peak_frac = float(peak_frac)
+    out.update(workload_target_pct=float(target) if target is not None else None,
+               workload_cpu_pct=float(cpu) if cpu is not None else None,
+               workload_peak_frac=peak_frac)
+    if peak_frac >= 0.5:
+        out["stress_profile"] = "peak"
+    elif peak_frac > 0:
+        out["stress_profile"] = "mixed"
+    elif n_base:
+        out["stress_profile"] = "base"
+    else:
+        out["stress_profile"] = "fixed"
+    return out
+
+
 HW_KEYS = ("cpu_psi", "mem_psi", "freq_ratio", "temp_max", "ram_pct", "load_per_core")
 
 

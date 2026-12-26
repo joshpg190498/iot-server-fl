@@ -178,7 +178,7 @@ class TelemetryWeightedFedAvg(FedAvg):
         telemetry_source: 'window' (normal), 'last' (fallback within telemetry_max_age_s)
         or 'none' (nothing: the formula applies the missing-telemetry policy).
         """
-        from fl_edge.aggregation.telemetry import has_hw_signals, window_signals
+        from fl_edge.aggregation.telemetry import has_hw_signals, window_signals, workload_window
 
         for r in rows:
             r["telemetry_source"] = "none"
@@ -200,6 +200,12 @@ class TelemetryWeightedFedAvg(FedAvg):
                         r["telemetry_source"] = "last"
             except Exception as exc:  # noqa: BLE001
                 log(WARNING, "[telemetry] %s: no se pudo leer la ventana (%s)", r["device_label"], exc)
+                conn.rollback()
+            try:
+                # Ground truth of the inference workload (A4): stored, never weighted
+                r.update(workload_window(conn, r["device_label"], r["t_start"], r["t_end"]))
+            except Exception as exc:  # noqa: BLE001
+                log(WARNING, "[workload] %s: no se pudo leer la carga (%s)", r["device_label"], exc)
                 conn.rollback()
 
     def _load_profiles(self, devices: List[str], conn) -> None:
@@ -438,6 +444,9 @@ class TelemetryWeightedFedAvg(FedAvg):
                 notes.append("sin telemetría: penalización" if r.get("hw_stress") else "sin telemetría")
             if not calibrating and not r.get("has_baseline"):
                 notes.append("sin línea base")
+            if r.get("workload_peak_frac") is not None:   # ground truth, not used by h_k
+                notes.append(f"carga {r.get('stress_profile')} "
+                             f"{r.get('workload_target_pct') or 0:.0f}% (pico {100 * r['workload_peak_frac']:.0f}%)")
             log(INFO, "[telemetry]   %-10s %5s %5s %6s %6s %6s %6s %6s | %5s %5s %5.1f%%%s",
                 (r["device_label"] or f"node{r['node_id']}")[:10],
                 f(r.get("steps_done"), "{:.0f}"), f(r.get("expected_steps"), "{:.0f}"),

@@ -57,7 +57,9 @@ def insert_updates(conn, round_id: int, rows: Iterable[Dict[str, Any]]) -> None:
             # 010: update quality, what the client used, client timings
             "UPDATE_NORM", "COSINE_TO_AGG", "LOO_DELTA_LOSS", "LOO_DELTA_ACC", "PARTITION_ID", "LABEL_ENTROPY", "CLASS_COUNTS",
             "MOMENTUM_USED", "PROXIMAL_MU_USED", "TIME_BUDGET_S_USED", "CLIENT_RECEIVED_UTC",
-            "CLIENT_SETUP_S", "STRESS_PROFILE"]
+            "CLIENT_SETUP_S", "STRESS_PROFILE",
+            # 012: inference workload during the training window (ground truth)
+            "WORKLOAD_TARGET_PCT", "WORKLOAD_CPU_PCT", "WORKLOAD_PEAK_FRAC"]
     updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols[2:])
     sql = (f"INSERT INTO UPDATES_FL ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) "
            f"ON CONFLICT (ID_ROUND_FL, NODE_ID) DO UPDATE SET {updates}")
@@ -85,7 +87,8 @@ def insert_updates(conn, round_id: int, rows: Iterable[Dict[str, Any]]) -> None:
                               r.get("class_counts"), r.get("momentum_used"),
                               r.get("proximal_mu_used"), r.get("time_budget_s_used"),
                               _utc(r.get("msg_received_unix")), _setup_s(r),
-                              r.get("stress_profile")))
+                              r.get("stress_profile"), r.get("workload_target_pct"),
+                              r.get("workload_cpu_pct"), r.get("workload_peak_frac")))
 
 
 def _int(v):
