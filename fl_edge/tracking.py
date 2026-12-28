@@ -231,7 +231,8 @@ class RunTracker:
         self._mlflow(f"registrar la ronda {server_round}", send)
 
     def end(self, status: str = "completed", model_version_id: Optional[int] = None,
-            extra_files: Optional[List[str]] = None) -> Dict[str, Any]:
+            extra_files: Optional[List[str]] = None, notes: Optional[str] = None) -> Dict[str, Any]:
+        """status: completed | failed | invalid (aborted to keep campaign runs paired)."""
         target = self.info.get("target_accuracy")
         hit = rounds_to_target(self.acc_by_round, target)
         summary = {
@@ -247,11 +248,12 @@ class RunTracker:
             """UPDATE RUN_FL SET STATUS = %s, ENDED_AT_UTC = (NOW() AT TIME ZONE 'UTC'),
                    DURATION_S = %s, ROUNDS_COMPLETED = %s, FINAL_ACCURACY = %s, BEST_ACCURACY = %s,
                    ROUNDS_TO_TARGET = %s, SECONDS_TO_TARGET = %s, NODES = %s,
-                   ID_MODEL_VERSION = COALESCE(%s, ID_MODEL_VERSION)
+                   ID_MODEL_VERSION = COALESCE(%s, ID_MODEL_VERSION),
+                   NOTES = COALESCE(%s, NOTES)
                WHERE RUN_ID = %s""",
             (status, summary["duration_s"], summary["rounds_completed"], summary["final_accuracy"],
              summary["best_accuracy"], summary["rounds_to_target"], summary["seconds_to_target"],
-             json.dumps(self.nodes, default=str), model_version_id, self.run_id))
+             json.dumps(self.nodes, default=str), model_version_id, notes, self.run_id))
 
         files = self.export(summary) + [f for f in (extra_files or []) if f and os.path.isfile(f)]
 

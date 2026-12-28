@@ -392,6 +392,7 @@ dependencies = [
     { name = "mlflow-skinny" },
     { name = "numpy" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pyyaml" },
     { name = "tensorflow-cpu" },
 ]
 
@@ -408,6 +409,7 @@ requires-dist = [
     { name = "mlflow-skinny", specifier = ">=3.18,<4" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
+    { name = "pyyaml", specifier = ">=6" },
     { name = "tensorflow-cpu", specifier = ">=2.16,<2.20" },
 ]
 

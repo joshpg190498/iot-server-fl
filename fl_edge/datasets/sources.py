@@ -3,7 +3,8 @@
 Kaggle is the validation source of the thesis (datasets and, later, pre-trained
 models). Downloads use the official `kagglehub` client. Public datasets do not
 need an account; if Kaggle asks for one, set KAGGLE_API_TOKEN (or KAGGLE_USERNAME
-and KAGGLE_KEY) in the server .env. Only the server downloads (IT side): devices
+and KAGGLE_KEY) only for that command (docker compose exec -e KAGGLE_API_TOKEN=... ),
+never in .env. Only the server downloads (IT side): devices
 never reach the internet.
 
 A local path (zip, folder or file) can replace the download, for servers without
@@ -74,7 +75,8 @@ def fetch(kaggle_handle: str, local: Optional[str] = None) -> Tuple[str, Dict]:
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(
                 f"no se pudo descargar '{kaggle_handle}' de Kaggle ({exc}). Si pide autenticación, "
-                "define KAGGLE_API_TOKEN en el .env del servidor (kaggle.com > Settings > API), "
+                "pásalo solo en el comando: docker compose exec -e KAGGLE_API_TOKEN=... "
+                "(kaggle.com > Settings > API), "
                 "o pasa un archivo local con --source.") from exc
         source = {"type": "kaggle", "handle": kaggle_handle,
                   "url": f"https://www.kaggle.com/datasets/{kaggle_handle}",

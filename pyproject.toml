@@ -15,6 +15,7 @@ dependencies = [
     "mlflow-skinny>=3.18,<4",       # experiment tracking (server only; clients never import it)
     "boto3>=1.35",                  # S3 API (server only): datasets, partitions, artifacts
     "kagglehub>=1.0,<2",            # Kaggle datasets and models (server only, IT side)
+    "pyyaml>=6",                    # experiments/campaign.yaml (campaign runner)
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -64,6 +65,9 @@ telemetry-max-age-s = ""
 telemetry-missing-hw-stress = ""
 persist-rounds = ""
 campaign = ""
+expected-devices = ""      # campaign runs only (fl_edge.campaign)
+abort-on-failure = ""      # campaign runs only
+register-model = true      # false: do not version the final model (campaign runs)
 dirichlet-alpha = ""
 leave-one-out = ""
 block = ""

@@ -1,0 +1,60 @@
+# Experimental campaign of the thesis (step A5). Versioned: every run of the campaign
+# is tied to this exact file. Run inside the SuperLink container:
+#   docker compose -f docker-compose.deploy.yml exec -d superlink uv run python -m fl_edge.campaign run experiments/campaign.yaml
+#   docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.campaign status experiments/campaign.yaml
+# Values here are experiment settings: they go to each run with --run-config and are
+# never written in .env (rule of claude/reglas-configuracion.md).
+
+name: tesis-v1
+
+# Exactly these devices in every run (paired comparison). A run that loses one is
+# stopped, marked invalid and repeated.
+devices: [NODE001, NODE003, VPNNODE001]
+
+# Settings of every run (block values override them)
+run_config:
+  dataset: har
+  model-name: har-mlp
+  num-server-rounds: 20
+  local-epochs: 20
+  local-time-budget-s: 15.0
+  dirichlet-alpha: 0.5
+  leave-one-out: true
+  stress-profile: workload-cycle      # label: experimental workload of experiments/workload
+  register-model: false               # campaign runs do not fill the model registry
+
+runner:
+  cooldown_s: 300                     # rest between runs (devices have no fan)
+  max_attempts: 3                     # a combination is tried at most 3 times
+  run_timeout_s: 7200                 # a run that takes longer is stopped
+
+blocks:
+  # H1-H3: baselines vs proposal, realistic workload with peaks
+  - name: main
+    strategies: [fedavg, fedprox, fednova, telemetry_weighted, fednova_health]
+    seeds: [1, 2, 3, 4, 5, 6]
+
+  # H4: which part of the health indicator matters (work deficit vs hardware causes)
+  - name: ablation
+    strategies: [telemetry_work, telemetry_hw]
+    seeds: [1, 2, 3, 4, 5, 6]
+
+  # The method does not depend on the model: other dataset and model (CNN)
+  - name: agnostic
+    strategies: [fedavg, telemetry_weighted]
+    seeds: [1, 2, 3]
+    run_config:
+      dataset: fashion_mnist
+      model-name: fashion-cnn
+      local-epochs: 1
+      local-time-budget-s: 40.0
+
+  # Dose-response of the health indicator. Needs the workload profile "steps" on the
+  # test devices (sudo python3 experiments/workload/install.py --profile steps), so it
+  # runs only when asked: ... campaign run experiments/campaign.yaml --block dose
+  - name: dose
+    manual: true
+    strategies: [telemetry_weighted]
+    seeds: [1]
+    run_config:
+      num-server-rounds: 16

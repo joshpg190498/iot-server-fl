@@ -103,9 +103,28 @@ docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_e
 ```
 
 Sin internet en el servidor: descarga el zip desde la página de Kaggle y pásalo con
-`--source /app/data/archive.zip`. Si Kaggle pide autenticación, define
-`KAGGLE_API_TOKEN` en `.env` (kaggle.com › Settings › API).
+`--source /app/data/archive.zip`. Si Kaggle pide autenticación, pasa el token solo en
+ese comando (`docker compose ... exec -e KAGGLE_API_TOKEN=... superlink ...`), nunca en
+el `.env`.
 
-Ajustes nuevos (`.env` o `--run-config`): `FL_DIRICHLET_ALPHA` (0 = IID) y
-`FL_LEAVE_ONE_OUT` (calidad de cada actualización en el conjunto de validación del
+Ajustes de experimento (`--run-config`, nunca `.env`): `dirichlet-alpha` (0 = IID) y
+`leave-one-out` (calidad de cada actualización en el conjunto de validación del
 servidor: `LOO_DELTA_LOSS` / `LOO_DELTA_ACC` en `UPDATES_FL`).
+
+## Campaña experimental (paso A5)
+
+`experiments/campaign.yaml` define todas las corridas de la tesis (bloques, estrategias,
+semillas, equipos y parámetros fijos). El programa las ejecuta en orden intercalado por
+semilla, se puede retomar, exige siempre los mismos equipos y repite las corridas que
+pierden un nodo (`invalid`).
+
+```cmd
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.campaign plan experiments/campaign.yaml
+docker compose -f docker-compose.deploy.yml exec -d superlink uv run python -m fl_edge.campaign run experiments/campaign.yaml
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.campaign status experiments/campaign.yaml
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.campaign stop experiments/campaign.yaml
+```
+
+Log: `results/<campaña>/campaign.log`; log de cada corrida en `results/<campaña>/logs/`.
+El bloque `dose` (dosis-respuesta) es manual: requiere el perfil `steps` en los equipos
+de prueba y se lanza con `--block dose`.

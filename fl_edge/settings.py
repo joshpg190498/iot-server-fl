@@ -50,6 +50,9 @@ SETTINGS: Dict[str, Tuple[Any, Callable[[Any], Any], str]] = {
     "persist-rounds": (True, as_bool, "save rounds and updates in ROUND_FL / UPDATES_FL"),
     # Experiment campaign (step 5): labels of the run, set by the campaign runner
     "campaign": ("", str, "campaign name (results/<campaign>/<run_id>/); '' = adhoc"),
+    # Campaign runs only (set by fl_edge.campaign through --run-config, never in .env)
+    "expected-devices": ("", str, "comma list: the run needs exactly these devices; '' = any"),
+    "abort-on-failure": (False, as_bool, "stop the run (status invalid) when a node fails"),
     "dirichlet-alpha": (0.5, float, "non-IID level of the partitions (Dirichlet alpha); 0 = IID"),
     "leave-one-out": (True, as_bool, "measure each update on the server validation set"),
     "block": ("", str, "block of the campaign design (A, B, C, D...)"),

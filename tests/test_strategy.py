@@ -275,3 +275,22 @@ def test_configure_train_sends_server_round_for_client_seeds():
     msgs = list(s.configure_train(4, _global(0.0), ConfigRecord({"seed": 7}),
                                   Mock(get_node_ids=Mock(return_value=[1, 2]))))
     assert all(int(m.content["config"]["server-round"]) == 4 for m in msgs)
+
+
+def test_abort_on_failure_stops_campaign_runs():
+    from fl_edge.strategy import RunAborted
+
+    failed = Mock()
+    failed.has_error.return_value = True
+    failed.error.reason = "Node Unavailable"
+    failed.error.code = 0
+    failed.metadata.src_node_id = 3
+    s = make()
+    s.configure_train(1, _global(0.0), ConfigRecord({}), Mock(get_node_ids=Mock(return_value=[1, 2, 3])))
+    s.abort_on_failure = True
+    with pytest.raises(RunAborted):
+        s.aggregate_train(1, [reply(1.0, 500, node_id=1), reply(1.0, 500, node_id=2), failed])
+    s2 = make()                       # production behaviour: goes on with the others
+    s2.configure_train(1, _global(0.0), ConfigRecord({}), Mock(get_node_ids=Mock(return_value=[1, 2, 3])))
+    arrays, _ = s2.aggregate_train(1, [reply(1.0, 500, node_id=1), reply(1.0, 500, node_id=2), failed])
+    assert arrays is not None and s2.round_info[1]["failures"] == 1

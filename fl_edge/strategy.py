@@ -51,6 +51,12 @@ WEIGHT_KEY = "fl-weight"  # clave temporal con ω_k (se quita tras agregar)
 NODE_INFO_KEY = "node-info"
 
 
+class RunAborted(RuntimeError):
+    """A node failed in a run that must keep the same nodes in every round (campaign
+    runs: the comparison between strategies is paired). The ServerApp stops the run
+    and marks it invalid so the campaign runner repeats it."""
+
+
 class TelemetryWeightedFedAvg(FedAvg):
     def __init__(
         self,
@@ -108,6 +114,9 @@ class TelemetryWeightedFedAvg(FedAvg):
         # Leave-one-out quality (step A3): the ServerApp sets a function
         # arrays -> (loss, accuracy) on its validation set. None = disabled.
         self.loo_fn = None
+        # Campaign runs (A5): stop at the first failed node instead of going on with
+        # fewer nodes (that run would not be comparable). Off in production.
+        self.abort_on_failure = False
 
     @property
     def gamma(self) -> float:
@@ -301,6 +310,9 @@ class TelemetryWeightedFedAvg(FedAvg):
             "telemetry_grace_s": self.telemetry_grace_s,
         }
         self.round_info[server_round] = info
+        if self.abort_on_failure and error_replies:
+            raise RunAborted(f"ronda {server_round}: {len(error_replies)} nodo(s) fallaron "
+                             f"({len(valid_replies)} respondieron)")
         if not valid_replies:
             return None, None
 

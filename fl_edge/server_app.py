@@ -46,6 +46,7 @@ from fl_edge.partitions import (  # partitions assigned by the server
 from fl_edge.records import arrayrecord_to_ndarrays, ndarrays_to_arrayrecord
 from fl_edge.registry.models import try_register_version  # [registro]
 from fl_edge.strategies.registry import get_strategy, is_platform_strategy
+from fl_edge.strategy import RunAborted
 from fl_edge.tracking import RunTracker, git_commit, versions
 from fl_edge.task import (
     DATASET_META,
@@ -211,6 +212,7 @@ def main(grid: Grid, context: Context) -> None:
         )
     strategy = get_strategy(strategy_name, **strategy_cfg)
     strategy.loo_fn = loo_fn
+    strategy.abort_on_failure = bool(settings.get(run, "abort-on-failure"))
     # Effective values: baselines force gamma = 0, only fedprox keeps mu (logs and registry)
     gamma = float(getattr(strategy, "gamma", 0.0))
     proximal_mu = float(getattr(strategy, "proximal_mu", 0.0))
@@ -235,6 +237,12 @@ def main(grid: Grid, context: Context) -> None:
     if data_source == "partition":
         print(f"[server] esperando {min_nodes} nodos para asignar particiones...")
         node_devices = discover_nodes(grid, min_nodes=min_nodes, timeout_s=timeout)
+        expected = {d.strip() for d in settings.get(run, "expected-devices").split(",") if d.strip()}
+        if expected and set(node_devices.values()) != expected:
+            # Campaign runs must always use the same devices (paired comparison)
+            raise RuntimeError(
+                f"equipos conectados {sorted(d or '?' for d in node_devices.values())} "
+                f"!= esperados {sorted(expected)}")
         num_partitions = settings.get(run, "num-partitions") or len(node_devices)
         assignment = assign_partitions(node_devices, num_partitions)
         node_partitions = {dev or f"node{nid}": {"node_id": str(nid), "partition": assignment.get(nid)}
@@ -316,8 +324,13 @@ def main(grid: Grid, context: Context) -> None:
             train_config=train_config,
             evaluate_fn=global_evaluate,
         )
-    except BaseException:
-        tracker.end("failed", extra_files=[csv_path])
+    except RunAborted as exc:
+        # Campaign run that lost a node: not comparable, the campaign runner repeats it
+        print(f"[server] corrida abortada: {exc}; queda como 'invalid'")
+        tracker.end("invalid", extra_files=[csv_path], notes=f"abortada: {exc}")
+        return
+    except BaseException as exc:
+        tracker.end("failed", extra_files=[csv_path], notes=f"{type(exc).__name__}: {exc}"[:500])
         raise
 
     # A run where no node delivered an update did not train anything: never register

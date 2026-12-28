@@ -59,6 +59,26 @@ def label_stats(y) -> tuple:
     return {str(int(c)): int(n) for c, n in zip(labels, counts)}, norm
 
 
+# Experiments only (iot-device-background/experiments/workload): when a run starts,
+# tell the local workload service, so its demand peaks are counted from the start of
+# the run and every strategy meets them at the same minutes. Local file, no new
+# channel; it does nothing on devices without the experiment (folder missing).
+WORKLOAD_ANCHOR = "/opt/fedsbc/var/workload/anchor.json"
+
+
+def _anchor_workload(run_id) -> None:
+    folder = os.path.dirname(WORKLOAD_ANCHOR)
+    if not os.path.isdir(folder):
+        return
+    try:
+        tmp = WORKLOAD_ANCHOR + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"run_id": str(run_id), "t": time.time()}, f)
+        os.replace(tmp, WORKLOAD_ANCHOR)
+    except OSError:
+        pass   # the experiment must never break the training
+
+
 @app.train()
 def train(msg: Message, context: Context) -> Message:
     t_received = time.time()  # client setup time = training start - this
@@ -98,6 +118,8 @@ def train(msg: Message, context: Context) -> Message:
     # the batch order of this node (paired comparison between strategies)
     run_seed = int(train_cfg.get("seed", 42))
     server_round = int(train_cfg.get("server-round", 0))
+    if server_round == 1:
+        _anchor_workload(msg.metadata.run_id)
     alpha = float(train_cfg.get("dirichlet-alpha", 0.0))
     if data_source == "local":
         data = load_local_data(os.environ.get("MODELS_DIR", "/opt/fedsbc/models"), model_name, dataset)
