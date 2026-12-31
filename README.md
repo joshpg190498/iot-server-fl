@@ -128,3 +128,18 @@ docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_e
 Log: `results/<campaña>/campaign.log`; log de cada corrida en `results/<campaña>/logs/`.
 El bloque `dose` (dosis-respuesta) es manual: requiere el perfil `steps` en los equipos
 de prueba y se lanza con `--block dose`.
+
+## Análisis de la campaña (paso A6)
+
+Figuras (PDF vectorial para LaTeX y PNG), tablas LaTeX/CSV y estadística de las corridas
+completas, en `results/<campaña>/report/`. Se puede ejecutar en cualquier momento: con pocas
+corridas dibuja lo que puede y lista lo pendiente en `README.md` del informe.
+
+```cmd
+docker compose -f docker-compose.deploy.yml exec superlink uv run --extra analysis python -m fl_edge.analysis experiments/campaign.yaml
+```
+
+Estadística pre-registrada (`claude/hipotesis-y-plan-v2.md`): pareada por semilla, Wilcoxon
+exacto, correlación biserial de rangos e IC 95 % por bootstrap; una prueba confirmatoria
+(propuesta vs FedAvg en precisión final) y el resto exploratorio con Holm.
+

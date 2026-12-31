@@ -18,6 +18,11 @@ dependencies = [
     "pyyaml>=6",                    # experiments/campaign.yaml (campaign runner)
 ]
 
+
+[project.optional-dependencies]
+# Only for the campaign analysis (fl_edge.analysis); not installed in the runs
+analysis = ["scipy>=1.13", "matplotlib>=3.9"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["fl_edge"]
 
