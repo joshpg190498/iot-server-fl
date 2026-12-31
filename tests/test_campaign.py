@@ -99,3 +99,33 @@ def test_runner_retries_invalid_and_resumes(tmp_path, monkeypatch):
     assert campaign.Runner(cfg, str(yaml_path)).attempts()["main/fedavg/s1"] == 1
     with psycopg.connect(url, autocommit=True) as c:
         c.execute("DELETE FROM RUN_FL WHERE CAMPAIGN = %s", (name,))
+
+
+def test_suspended_host_invalidates_the_run(tmp_path, monkeypatch):
+    """The Docker VM sleeps with the host: a long gap between checks stops the run and
+    marks it invalid (its round times include the sleep)."""
+    from datetime import datetime
+
+    fake = tmp_path / "flwr"
+    fake.write_text(f"#!{sys.executable}\nimport sys, time\nif 'stop' in sys.argv: sys.exit(0)\nprint('Successfully started run 7', flush=True)\ntime.sleep(30)\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("FEDSBC_FLWR_BIN", str(fake))
+    monkeypatch.setattr(campaign, "ROOT", tmp_path)
+    monkeypatch.setattr(campaign, "POLL_S", 0.2)
+    clock = {"t": 1000.0, "calls": 0}
+
+    def fake_time():                       # jumps 1 h at the 3rd check
+        clock["calls"] += 1
+        clock["t"] += 0.2 + (3600 if clock["calls"] == 4 else 0)
+        return clock["t"]
+
+    monkeypatch.setattr(campaign.time, "time", fake_time)
+    row = {"RUN_ID": "r1", "STATUS": "completed", "NOTES": None, "STARTED_AT_UTC": datetime(2100, 1, 1),
+           "DURATION_S": 1, "FINAL_ACCURACY": 0.8}
+    monkeypatch.setattr(campaign, "runs_of", lambda conn, name, job: [row])
+    executed = []
+    conn = type("C", (), {"execute": lambda self, q, p=None: executed.append((q, p))})()
+    cfg = {"name": "t", "devices": ["NODE001"], "blocks": [], "runner": {"run_timeout_s": 7200}}
+    status = campaign.Runner(cfg, "x").run_job(conn, campaign.Job("main", "fedavg", 1, {}), 1)
+    assert status == "invalid"
+    assert executed and "servidor suspendido" in executed[0][1][0]

@@ -39,6 +39,8 @@ from typing import Any, Dict, List, Optional
 ROOT = Path(__file__).resolve().parents[1]          # project root (pyproject.toml)
 FEDERATION = "edge-sbc"
 TELEMETRY_FRESH_S = 90                                # agent alive = telemetry this recent
+POLL_S = 10                                           # check the running run every 10 s
+SUSPEND_GAP_S = 120                                   # a longer gap between checks = host suspended
 
 
 @dataclass
@@ -205,17 +207,33 @@ class Runner:
         cmd = [self.flwr(), "run", ".", FEDERATION, "--stream", "--run-config", run_config_arg(job.run_config)]
         self.log(f"▶ {job.key} (intento {attempt}/{self.max_attempts}) | log {log_path.relative_to(ROOT)}")
         t0 = time.time()
+        problem = ""
         with open(log_path, "w") as out:
             proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, text=True)
-            try:
-                proc.wait(timeout=self.run_timeout_s)
-            except subprocess.TimeoutExpired:
-                self.log(f"  {job.key}: más de {self.run_timeout_s:.0f} s, se detiene")
-                flower_id = re.search(r"Successfully started run (\d+)", log_path.read_text())
-                if flower_id:
-                    subprocess.run([self.flwr(), "stop", flower_id.group(1), ".", FEDERATION],
-                                   cwd=ROOT, capture_output=True)
-                proc.kill()
+            # Wall-clock loop (not proc.wait): if the host sleeps, the monotonic clock of
+            # the Docker VM stops too and a timeout would never fire. A suspension also
+            # ruins the run (nodes drop, round times include the sleep): stop it.
+            last = time.time()
+            while proc.poll() is None:
+                time.sleep(POLL_S)
+                now = time.time()
+                if now - last > SUSPEND_GAP_S:
+                    problem = (f"servidor suspendido ~{(now - last) / 60:.0f} min durante la corrida "
+                               f"(tiempos inválidos)")
+                elif now - t0 > self.run_timeout_s:
+                    problem = f"más de {self.run_timeout_s:.0f} s"
+                last = now
+                if problem:
+                    self.log(f"  {job.key}: {problem}; se detiene")
+                    flower_id = re.search(r"Successfully started run (\d+)", log_path.read_text())
+                    if flower_id:
+                        try:
+                            subprocess.run([self.flwr(), "stop", flower_id.group(1), ".", FEDERATION],
+                                           cwd=ROOT, capture_output=True, timeout=60)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    proc.kill()
+                    break
         # Result from RUN_FL (the ServerApp writes it), not from the CLI exit code
         rows = [r for r in runs_of(conn, self.name, job) if r["STARTED_AT_UTC"] >= launched]
         if not rows:
@@ -224,6 +242,11 @@ class Runner:
                      f"Final del log: {tail[-300:]}")
             return "no-run"
         r = rows[-1]
+        if problem and r["STATUS"] != "invalid":
+            # Not comparable (suspension or timeout): repeat it
+            conn.execute("UPDATE RUN_FL SET STATUS = 'invalid', NOTES = %s WHERE RUN_ID = %s",
+                         (f"campaign: {problem}", r["RUN_ID"]))
+            r["STATUS"], r["NOTES"] = "invalid", f"campaign: {problem}"
         if r["STATUS"] == "running":   # ServerApp died without closing its run
             conn.execute("UPDATE RUN_FL SET STATUS = 'failed', NOTES = %s WHERE RUN_ID = %s",
                          ("campaign: el ServerApp terminó sin cerrar la corrida", r["RUN_ID"]))
