@@ -359,26 +359,69 @@ def main(grid: Grid, context: Context) -> None:
         num_params = int(model.count_params())
     except Exception:  # noqa: BLE001
         num_params = None
+    metrics = {**last["metrics"], **_per_class(model, testset, dataset), "round": last["round"]}
     registered = try_register_version(
         model_name=model_name,
         tflite_path=last["tflite"],
         keras_path=last["keras"],
         num_params=num_params,
-        metrics={
-            **last["metrics"],
-            "strategy": strategy_name,
-            "gamma": gamma,
-            "num_rounds": num_rounds,
-            "rounds_completed": last["round"],
-            "dataset": dataset,
-            "local_epochs": int(run["local-epochs"]),
-            "learning_rate": lr,
-            "metrics_csv": csv_path,
-            "run_id": run_id,
-        },
+        metrics=metrics,
+        task_type="classification",
+        card=_card_extra(run, dataset, strategy_name, gamma, num_rounds, last["round"], lr, seed),
+        run_id=run_id,
+        mlflow_run_id=tracker.mlflow_run_id,
     )
     tracker.end("completed", model_version_id=(registered or {}).get("id_model_version"),
-                extra_files=[csv_path])
+                extra_files=[csv_path],
+                model_files=[f for f in (last["tflite"], last["keras"]) if f] if registered else None)
+
+
+def _dataset_classes(dataset: str) -> list:
+    if is_served(dataset):
+        from fl_edge.datasets.registry import SPECS
+
+        return list(SPECS[dataset].classes)
+    return []
+
+
+def _per_class(model, testset, dataset: str) -> dict:
+    """Recall of every class on the test set (model card and web). Empty on error."""
+    try:
+        import numpy as np
+
+        x, y = testset
+        y = np.asarray(y)
+        y = y.argmax(axis=1) if y.ndim > 1 else y.reshape(-1)
+        pred = model.predict(x, verbose=0).argmax(axis=1)
+        names = _dataset_classes(dataset) or [str(c) for c in range(int(max(y.max(), pred.max())) + 1)]
+        recall = {names[c]: float((pred[y == c] == c).mean()) for c in range(len(names)) if (y == c).any()}
+        return {"per_class_recall": recall}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[registry] AVISO: sin métricas por clase ({exc})")
+        return {}
+
+
+def _card_extra(run, dataset: str, strategy_name: str, gamma, num_rounds: int, rounds_done: int,
+                lr: float, seed: int) -> dict:
+    """Model card fields known by the server: labels, dataset, framework and lineage."""
+    import tensorflow as tf
+
+    info = _dataset_info(dataset)
+    return {
+        "labels": _dataset_classes(dataset),
+        "framework": {"name": "tensorflow", "version": tf.__version__, "runtime": "tflite"},
+        "dataset": {"name": dataset, "version": info.get("dataset_version"),
+                    "source": (info.get("dataset_source") or {}).get("source"),
+                    "license": (info.get("dataset_source") or {}).get("license"),
+                    "citation": (info.get("dataset_source") or {}).get("citation")},
+        "lineage": {"strategy": strategy_name, "gamma": gamma, "rounds": rounds_done,
+                    "rounds_planned": num_rounds, "seed": seed, "learning_rate": lr,
+                    "local_epochs": int(run["local-epochs"]),
+                    "campaign": settings.get(run, "campaign") or None,
+                    "block": settings.get(run, "block") or None,
+                    "dirichlet_alpha": settings.get(run, "dirichlet-alpha"),
+                    "git_commit": git_commit()},
+    }
 
 
 def _dataset_info(dataset: str) -> dict:

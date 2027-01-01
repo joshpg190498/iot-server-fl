@@ -231,7 +231,8 @@ class RunTracker:
         self._mlflow(f"registrar la ronda {server_round}", send)
 
     def end(self, status: str = "completed", model_version_id: Optional[int] = None,
-            extra_files: Optional[List[str]] = None, notes: Optional[str] = None) -> Dict[str, Any]:
+            extra_files: Optional[List[str]] = None, notes: Optional[str] = None,
+            model_files: Optional[List[str]] = None) -> Dict[str, Any]:
         """status: completed | failed | invalid (aborted to keep campaign runs paired)."""
         target = self.info.get("target_accuracy")
         hit = rounds_to_target(self.acc_by_round, target)
@@ -267,6 +268,9 @@ class RunTracker:
                 self._client.log_batch(self.mlflow_run_id, metrics=ms)
             for f in files:
                 self._client.log_artifact(self.mlflow_run_id, f, artifact_path="export")
+            for f in model_files or []:            # registered model, linked to this run (B1)
+                if os.path.isfile(f):
+                    self._client.log_artifact(self.mlflow_run_id, f, artifact_path="model")
             self._client.set_terminated(self.mlflow_run_id,
                                         status="FINISHED" if status == "completed" else "FAILED")
 

@@ -1,7 +1,7 @@
-"""Registro de modelos y artefactos (MLOps) del servidor FL.
+"""Model registry of the FL server (MLOps, step B1).
 
-- ``models``: registra una versión (MODEL / MODEL_VERSION), calcula su sha256 y
-  la copia al almacén de artefactos con el layout ``<name>/<version>/model.tflite``.
-- ``artifact_server``: sirve ese almacén por HTTP para que el model-manager del
-  dispositivo descargue el ``.tflite``.
+- ``models``: registers a version (MODEL / MODEL_VERSION), uploads its files to the
+  models bucket (S3) with the layout ``<name>/<version>/model.tflite`` and keeps its
+  life cycle (candidate, approved, published, archived).
+Devices download a version only through the mTLS artifact gateway (iot-server-background).
 """

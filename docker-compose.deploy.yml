@@ -9,8 +9,9 @@
 #   docker compose -f docker-compose.deploy.yml exec superlink uv run flwr run . edge-sbc --stream
 #   docker compose -f docker-compose.deploy.yml down
 #
-# Al terminar `flwr run`, el modelo final queda registrado en MODEL_VERSION
-# (buscar en el log la línea "[registry] modelo registrado -> ...").
+# Al terminar `flwr run`, el modelo final queda registrado en MODEL_VERSION y en S3
+# (buscar en el log la línea "[registry] modelo registrado -> ..."). Registro a mano:
+#   docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.registry.models list
 # =====================================================================
 services:
   superlink:
@@ -34,16 +35,15 @@ services:
     volumes:
       - .:/app                            # código en vivo (venv en /opt/venv)
       - ./deploy/flwr-config.toml:/root/.flwr/config.toml   # conexión edge-sbc registrada
-    # [registro] El ServerApp corre aquí: al terminar el entrenamiento registra
-    # el modelo final en Postgres (iot-server-infra) y lo copia a ./artifacts,
-    # que es la carpeta que sirve docker-compose.artifacts.yml a las Pi.
+    # [registro] El ServerApp corre aquí: al terminar el entrenamiento registra el
+    # modelo final en MODEL_VERSION (Postgres) y sube los archivos al bucket de
+    # modelos (S3). Las Pi lo descargan solo por la pasarela mTLS (iot-server-background).
     # Platform settings (FEDSBC_ENV, FL_*): see .env.example. Optional file: without it
     # the defaults of fl_edge/settings.py apply (FEDSBC_ENV defaults to dev).
     env_file:
       - path: .env
         required: false
     environment:
-      ARTIFACTS_DIR: /app/artifacts
       # Prepared datasets (Kaggle) cached here; ./data/cache on the host (not in git).
       # S3_* (Garage of iot-server-infra) and KAGGLE_API_TOKEN come from .env
       FEDSBC_DATA_CACHE: /app/data/cache

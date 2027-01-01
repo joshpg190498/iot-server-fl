@@ -166,3 +166,26 @@ Estadística pre-registrada (`claude/hipotesis-y-plan-v2.md`): pareada por semil
 exacto, correlación biserial de rangos e IC 95 % por bootstrap; una prueba confirmatoria
 (propuesta vs FedAvg en precisión final) y el resto exploratorio con Holm.
 
+
+## Registro de modelos (paso B1)
+
+Postgres (`MODEL`, `MODEL_VERSION`) es el registro de la plataforma y S3 guarda los
+archivos: `fedsbc-models/<modelo>/<versión>/model.tflite`, `model.keras` y `model.json`
+(ficha del modelo: entrada y salida, etiquetas, dataset, linaje y métricas). MLflow guarda
+el modelo junto a su corrida (`MLFLOW_RUN_ID`). Los dispositivos nunca acceden a S3:
+descargan la versión asignada por la pasarela mTLS.
+
+Ciclo de vida: `candidate` → `approved` → `published` → `archived`. Al registrarse, una
+versión se aprueba sola si `test_accuracy ≥ REGISTRY_MIN_ACCURACY` y no empeora más de
+`REGISTRY_MAX_DROP` frente a la publicada (`.env`). Publicar es siempre manual; como máximo
+hay una versión publicada por modelo. Cada cambio queda en `MODEL_VERSION_EVENT`.
+
+```cmd
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.registry.models list
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.registry.models register --model har-mlp --tflite checkpoints/global_r20.tflite --keras checkpoints/global_r20.keras --run-id <RUN_ID>
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.registry.models show --model har-mlp --version 1
+docker compose -f docker-compose.deploy.yml exec superlink uv run python -m fl_edge.registry.models publish --model har-mlp --version 1 --reason "..."
+```
+
+Al final de cada `flwr run` con `register-model=true`, el ServerApp registra el modelo
+global con su linaje. Las corridas de la campaña usan `register-model=false`.
