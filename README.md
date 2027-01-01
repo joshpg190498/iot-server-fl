@@ -129,6 +129,15 @@ Log: `results/<campaña>/campaign.log`; log de cada corrida en `results/<campañ
 El bloque `dose` (dosis-respuesta) es manual: requiere el perfil `steps` en los equipos
 de prueba y se lanza con `--block dose`.
 
+**Por sesiones** (si el servidor no puede quedar encendido): `--hours` limita la sesión; no
+lanza una corrida que no alcance a terminar y se detiene sola. El próximo `run` retoma donde
+quedó. Si el servidor se apaga en medio de una corrida, esa corrida queda `invalid` al
+siguiente arranque y se repite sin gastar intento.
+
+```cmd
+docker compose -f docker-compose.deploy.yml exec -d superlink uv run python -m fl_edge.campaign run experiments/campaign.yaml --hours 5
+```
+
 **Servidor en una laptop:** si el equipo se suspende, la máquina virtual de Docker también, y
 la corrida en curso se pierde (queda `invalid` con la nota "servidor suspendido"; se repite
 sin gastar uno de los `max_attempts`, hasta 5 veces). Mientras dure la campaña, en el host

@@ -20,6 +20,10 @@ Design:
 - A host suspension (laptop asleep) also makes the run invalid, but it is a problem
   of the server, not of the strategy: it does not use one of the max_attempts (it is
   repeated up to MAX_SUSPENDED times). Run scripts/keep_awake.py on the host.
+- Sessions (a server that is not always on): `run --hours 5` launches runs only
+  while one more run still fits in the session, then stops cleanly. A run cut by a
+  shutdown stays "running" in RUN_FL; the next start closes it as invalid (it does not
+  use an attempt either).
 - Before each run it waits until every device sends telemetry (agent alive), and
   rests runner.cooldown_s after each run (test devices have no fan).
 """
@@ -46,6 +50,7 @@ POLL_S = 10                                           # check the running run ev
 SUSPEND_GAP_S = 120                                   # a longer gap between checks = host suspended
 SUSPEND_NOTE = "servidor suspendido"                  # NOTES mark of such runs (RUN_FL)
 MAX_SUSPENDED = 5                                     # repeats of one run after suspensions
+DEFAULT_RUN_S = 40 * 60                               # run length guess before any run ends
 
 
 @dataclass
@@ -190,6 +195,10 @@ class Runner:
             try:
                 pid = int(self.pid_file.read_text())
                 os.kill(pid, 0)
+                # After a restart of the container the pid can belong to another program
+                cmdline = Path(f"/proc/{pid}/cmdline")
+                if cmdline.exists() and b"fl_edge.campaign" not in cmdline.read_bytes():
+                    raise ProcessLookupError
                 raise SystemExit(f"ya hay un programa de campaña en curso (pid {pid}); "
                                  f"si no es así, borra {self.pid_file}")
             except (ValueError, ProcessLookupError, PermissionError):
@@ -220,9 +229,9 @@ class Runner:
         launched = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=5)
         log_path = self.dir / "logs" / f"{job.block}-{job.strategy}-s{job.seed}-try{attempt}.log"
         cmd = [self.flwr(), "run", ".", FEDERATION, "--stream", "--run-config", run_config_arg(job.run_config)]
-        counted, suspended = self.tries(conn, job)
+        counted, suspended = self.tries(conn, job)      # already includes this try
         extra = f", +{suspended} repetida(s) por suspensión" if suspended else ""
-        self.log(f"▶ {job.key} (intento {counted + 1}/{self.max_attempts}{extra}) | "
+        self.log(f"▶ {job.key} (intento {counted}/{self.max_attempts}{extra}) | "
                  f"log {log_path.relative_to(ROOT)}")
         t0 = time.time()
         problem = ""
@@ -274,17 +283,37 @@ class Runner:
                  + (f" | {r['NOTES']}" if r.get("NOTES") and r["STATUS"] != "completed" else ""))
         return r["STATUS"]
 
+    def close_cut_runs(self, conn) -> None:
+        """Runs left "running" by a shutdown of the server (no runner can be running them:
+        we hold the lock). Closed as invalid with the suspension mark."""
+        cur = conn.execute(
+            """UPDATE RUN_FL SET STATUS = 'invalid', NOTES = %s
+               WHERE CAMPAIGN = %s AND STATUS = 'running' RETURNING BLOCK, STRATEGY, SEED""",
+            (f"campaign: {SUSPEND_NOTE} o apagado antes de terminar la corrida (no cuenta como intento)",
+             self.name))
+        for b, st, seed in cur.fetchall():
+            self.log(f"  {b}/{st}/s{seed}: quedó cortada por un apagado del servidor; se marca invalid")
+
+    def run_length_s(self, conn) -> float:
+        cur = conn.execute("SELECT AVG(DURATION_S) FROM RUN_FL WHERE CAMPAIGN = %s AND STATUS = 'completed'",
+                           (self.name,))
+        mean = cur.fetchone()[0]
+        return float(mean) if mean else DEFAULT_RUN_S
+
     # ---- whole campaign
-    def run(self, only_block: Optional[str] = None) -> int:
+    def run(self, only_block: Optional[str] = None, hours: Optional[float] = None) -> int:
         self.lock()
         try:
             if self.stop_file.exists():
                 self.stop_file.unlink()
             jobs = plan(self.cfg, only_block)
             planned = len(jobs)
+            deadline = time.time() + hours * 3600 if hours else None
             self.log(f"campaña '{self.name}' ({self.config_path}): {len(jobs)} corridas planificadas"
-                     + (f", bloque {only_block}" if only_block else ""))
+                     + (f", bloque {only_block}" if only_block else "")
+                     + (f", sesión de {hours:g} h" if hours else ""))
             with _connect() as conn:
+                self.close_cut_runs(conn)
                 for i, job in enumerate(jobs, 1):
                     if self.stop_file.exists():
                         self.log("detenida a pedido (STOP)")
@@ -293,6 +322,13 @@ class Runner:
                         continue
                     if not self.can_try(conn, job):
                         continue
+                    if deadline is not None:
+                        need = self.run_length_s(conn) * 1.15      # margin for a slow run
+                        if time.time() + need > deadline:
+                            self.log(f"fin de la sesión: otra corrida (~{need / 60:.0f} min) no termina "
+                                     f"antes del límite; se retoma con el próximo 'run'")
+                            self.log("campaña en pausa: " + summary_line(self.cfg))
+                            return 0
                     self.wait_devices(conn)
                     if self.stop_file.exists():
                         continue
@@ -302,6 +338,8 @@ class Runner:
                     if status != "completed" and self.can_try(conn, job):
                         # Try it again later in this pass (after the cooldown)
                         jobs.append(job)
+                    if deadline is not None and time.time() + self.run_length_s(conn) * 1.15 > deadline:
+                        continue            # no rest: the session ends at the next check
                     self.log(f"  descanso {self.cooldown_s:.0f} s")
                     time.sleep(self.cooldown_s)
             self.log("campaña terminada: " + summary_line(self.cfg))
@@ -376,6 +414,8 @@ def main(argv=None) -> int:
     p.add_argument("command", choices=["plan", "run", "status", "stop"])
     p.add_argument("config", help="experiments/campaign.yaml")
     p.add_argument("--block", help="solo este bloque (necesario para los bloques manuales)")
+    p.add_argument("--hours", type=float,
+                   help="run: duración de la sesión; no lanza una corrida que no termine antes")
     args = p.parse_args(argv)
 
     cfg = load(args.config)
@@ -393,7 +433,7 @@ def main(argv=None) -> int:
         runner.stop_file.write_text("stop\n")
         print("Se detendrá al terminar la corrida actual.")
         return 0
-    return Runner(cfg, args.config).run(args.block)
+    return Runner(cfg, args.config).run(args.block, args.hours)
 
 
 if __name__ == "__main__":

@@ -170,3 +170,50 @@ def test_keep_awake_follows_the_campaign(tmp_path, monkeypatch):
     monkeypatch.setattr(ka.Awake, "release", lambda self: held.append("released"))
     assert ka.main([]) == 0
     assert held[-1] == "released" and held.count(1) >= 3
+
+
+def test_session_and_cut_runs(tmp_path, monkeypatch):
+    """--hours does not launch a run that does not fit, and a run left "running" by a
+    shutdown is closed as invalid without using an attempt."""
+    import psycopg
+
+    url = os.environ.get("PG_TEST_URL")
+    if not url:
+        pytest.skip("PG_TEST_URL not set")
+    name = "pytest-session"
+    yaml_path = tmp_path / "c.yaml"
+    yaml_path.write_text(textwrap.dedent(f"""
+        name: {name}
+        devices: [NODE001]
+        run_config: {{dataset: har}}
+        runner: {{cooldown_s: 0, max_attempts: 3}}
+        blocks:
+          - {{name: main, strategies: [fedavg], seeds: [1]}}
+    """))
+    with psycopg.connect(url, autocommit=True) as c:
+        c.execute("DELETE FROM RUN_FL WHERE CAMPAIGN = %s", (name,))
+        c.execute("INSERT INTO RUN_FL (RUN_ID, CAMPAIGN, BLOCK, STRATEGY, SEED, STATUS) "
+                  "VALUES ('cut1', %s, 'main', 'fedavg', 1, 'running')", (name,))
+    monkeypatch.setenv("FEDSBC_FLWR_BIN", "/bin/false")          # must not be launched
+    monkeypatch.setattr(campaign, "_connect", lambda: psycopg.connect(url, autocommit=True))
+    monkeypatch.setattr(campaign, "stale_devices", lambda conn, devices: [])
+    monkeypatch.setattr(campaign, "ROOT", tmp_path)
+    cfg = campaign.load(str(yaml_path))
+    runner = campaign.Runner(cfg, str(yaml_path))
+    runner.add_attempt(campaign.Job("main", "fedavg", 1))         # the cut run had used one
+    assert runner.run(hours=0.1) == 0                              # 6 min < 40 min: no launch
+    log = (tmp_path / "results" / name / "campaign.log").read_text()
+    assert "fin de la sesión" in log and "cortada por un apagado" in log
+    with psycopg.connect(url, autocommit=True) as c:
+        status = c.execute("SELECT STATUS FROM RUN_FL WHERE RUN_ID = 'cut1'").fetchone()[0]
+        c.execute("DELETE FROM RUN_FL WHERE CAMPAIGN = %s", (name,))
+    assert status == "invalid"
+    assert not (tmp_path / "results" / name / "runner.pid").exists()
+
+
+def test_stale_pid_of_another_program_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setattr(campaign, "ROOT", tmp_path)
+    runner = campaign.Runner({"name": "t", "devices": [], "blocks": []}, "x")
+    runner.pid_file.write_text(str(os.getpid()))                   # alive, but it is pytest
+    runner.lock()
+    assert runner.pid_file.read_text() == str(os.getpid())
