@@ -17,6 +17,9 @@ Design:
 - Paired comparison: every run asks for exactly the campaign devices
   (expected-devices) and stops at the first failed node (abort-on-failure). Such a
   run ends as "invalid" and is tried again, up to runner.max_attempts.
+- A host suspension (laptop asleep) also makes the run invalid, but it is a problem
+  of the server, not of the strategy: it does not use one of the max_attempts (it is
+  repeated up to MAX_SUSPENDED times). Run scripts/keep_awake.py on the host.
 - Before each run it waits until every device sends telemetry (agent alive), and
   rests runner.cooldown_s after each run (test devices have no fan).
 """
@@ -41,6 +44,8 @@ FEDERATION = "edge-sbc"
 TELEMETRY_FRESH_S = 90                                # agent alive = telemetry this recent
 POLL_S = 10                                           # check the running run every 10 s
 SUSPEND_GAP_S = 120                                   # a longer gap between checks = host suspended
+SUSPEND_NOTE = "servidor suspendido"                  # NOTES mark of such runs (RUN_FL)
+MAX_SUSPENDED = 5                                     # repeats of one run after suspensions
 
 
 @dataclass
@@ -170,6 +175,16 @@ class Runner:
         self.attempts_file.write_text(json.dumps(a, indent=2))
         return a[job.key]
 
+    def tries(self, conn, job: Job) -> tuple:
+        """(attempts that count, runs lost to a host suspension). The suspended runs
+        are read from RUN_FL, so earlier ones are also given back."""
+        suspended = sum(SUSPEND_NOTE in (r.get("NOTES") or "") for r in runs_of(conn, self.name, job))
+        return max(self.attempts().get(job.key, 0) - suspended, 0), suspended
+
+    def can_try(self, conn, job: Job) -> bool:
+        used, suspended = self.tries(conn, job)
+        return used < self.max_attempts and suspended < MAX_SUSPENDED
+
     def lock(self) -> None:
         if self.pid_file.exists():
             try:
@@ -205,7 +220,10 @@ class Runner:
         launched = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=5)
         log_path = self.dir / "logs" / f"{job.block}-{job.strategy}-s{job.seed}-try{attempt}.log"
         cmd = [self.flwr(), "run", ".", FEDERATION, "--stream", "--run-config", run_config_arg(job.run_config)]
-        self.log(f"▶ {job.key} (intento {attempt}/{self.max_attempts}) | log {log_path.relative_to(ROOT)}")
+        counted, suspended = self.tries(conn, job)
+        extra = f", +{suspended} repetida(s) por suspensión" if suspended else ""
+        self.log(f"▶ {job.key} (intento {counted + 1}/{self.max_attempts}{extra}) | "
+                 f"log {log_path.relative_to(ROOT)}")
         t0 = time.time()
         problem = ""
         with open(log_path, "w") as out:
@@ -218,8 +236,8 @@ class Runner:
                 time.sleep(POLL_S)
                 now = time.time()
                 if now - last > SUSPEND_GAP_S:
-                    problem = (f"servidor suspendido ~{(now - last) / 60:.0f} min durante la corrida "
-                               f"(tiempos inválidos)")
+                    problem = (f"{SUSPEND_NOTE} ~{(now - last) / 60:.0f} min durante la corrida "
+                               f"(tiempos inválidos; no cuenta como intento)")
                 elif now - t0 > self.run_timeout_s:
                     problem = f"más de {self.run_timeout_s:.0f} s"
                 last = now
@@ -263,6 +281,7 @@ class Runner:
             if self.stop_file.exists():
                 self.stop_file.unlink()
             jobs = plan(self.cfg, only_block)
+            planned = len(jobs)
             self.log(f"campaña '{self.name}' ({self.config_path}): {len(jobs)} corridas planificadas"
                      + (f", bloque {only_block}" if only_block else ""))
             with _connect() as conn:
@@ -272,15 +291,15 @@ class Runner:
                         return 0
                     if any(r["STATUS"] == "completed" for r in runs_of(conn, self.name, job)):
                         continue
-                    if self.attempts().get(job.key, 0) >= self.max_attempts:
+                    if not self.can_try(conn, job):
                         continue
                     self.wait_devices(conn)
                     if self.stop_file.exists():
                         continue
-                    attempt = self.add_attempt(job)
-                    self.log(f"[{i}/{len(jobs)}]")
+                    attempt = self.add_attempt(job)      # raw count: unique log file per try
+                    self.log(f"[{i}/{len(jobs)}]" + (" (repetición)" if i > planned else ""))
                     status = self.run_job(conn, job, attempt)
-                    if status != "completed" and attempt < self.max_attempts:
+                    if status != "completed" and self.can_try(conn, job):
                         # Try it again later in this pass (after the cooldown)
                         jobs.append(job)
                     self.log(f"  descanso {self.cooldown_s:.0f} s")
@@ -311,7 +330,8 @@ def status_rows(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         for b in cfg["blocks"]:
             jobs = plan(cfg, b["name"])
             row = {"block": b["name"], "manual": bool(b.get("manual")), "total": len(jobs),
-                   "completed": 0, "invalid": 0, "failed": 0, "exhausted": 0, "durations": []}
+                   "completed": 0, "invalid": 0, "suspended": 0, "failed": 0, "exhausted": 0,
+                   "durations": []}
             for job in jobs:
                 runs = runs_of(conn, cfg["name"], job)
                 ok = [r for r in runs if r["STATUS"] == "completed"]
@@ -319,7 +339,10 @@ def status_rows(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
                 row["invalid"] += sum(r["STATUS"] == "invalid" for r in runs)
                 row["failed"] += sum(r["STATUS"] == "failed" for r in runs)
                 row["durations"] += [r["DURATION_S"] for r in ok if r["DURATION_S"]]
-                if not ok and attempts.get(job.key, 0) >= runner.max_attempts:
+                suspended = sum(SUSPEND_NOTE in (r.get("NOTES") or "") for r in runs)
+                row["suspended"] += suspended
+                used = max(attempts.get(job.key, 0) - suspended, 0)
+                if not ok and (used >= runner.max_attempts or suspended >= MAX_SUSPENDED):
                     row["exhausted"] += 1
             out.append(row)
     return out
@@ -329,7 +352,7 @@ def print_status(cfg: Dict[str, Any]) -> None:
     rows = status_rows(cfg)
     runner = Runner(cfg, "")
     print(f"Campaña {cfg['name']} | equipos {', '.join(cfg['devices'])}")
-    print(f"{'bloque':<10} {'hechas':>7} {'total':>6} {'inválidas':>10} {'fallidas':>9} {'agotadas':>9}  duración media")
+    print(f"{'bloque':<10} {'hechas':>7} {'total':>6} {'inválidas':>10} {'(suspens.)':>10} {'fallidas':>9} {'agotadas':>9}  duración media")
     durations, pending = [], 0
     for r in rows:
         d = r["durations"]
@@ -337,7 +360,7 @@ def print_status(cfg: Dict[str, Any]) -> None:
         if not r["manual"]:
             pending += r["total"] - r["completed"] - r["exhausted"]
         mean = f"{sum(d) / len(d) / 60:.0f} min" if d else "-"
-        print(f"{r['block']:<10} {r['completed']:>7} {r['total']:>6} {r['invalid']:>10} {r['failed']:>9} "
+        print(f"{r['block']:<10} {r['completed']:>7} {r['total']:>6} {r['invalid']:>10} {r['suspended']:>10} {r['failed']:>9} "
               f"{r['exhausted']:>9}  {mean}{'  (manual)' if r['manual'] else ''}")
     if pending:
         per_run = (sum(durations) / len(durations) if durations else 50 * 60) + runner.cooldown_s

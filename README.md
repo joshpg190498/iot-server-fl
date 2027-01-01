@@ -129,6 +129,20 @@ Log: `results/<campaña>/campaign.log`; log de cada corrida en `results/<campañ
 El bloque `dose` (dosis-respuesta) es manual: requiere el perfil `steps` en los equipos
 de prueba y se lanza con `--block dose`.
 
+**Servidor en una laptop:** si el equipo se suspende, la máquina virtual de Docker también, y
+la corrida en curso se pierde (queda `invalid` con la nota "servidor suspendido"; se repite
+sin gastar uno de los `max_attempts`, hasta 5 veces). Mientras dure la campaña, en el host
+(fuera de Docker, solo Python estándar):
+
+```cmd
+python scripts/keep_awake.py
+```
+
+No cambia la configuración de energía: es un pedido temporal al sistema operativo que se
+retira al terminar el script, y el script termina solo cuando termina la campaña. En
+Windows mantiene la pantalla encendida (con Modern Standby el equipo puede suspenderse al
+apagarse la pantalla) y cerrar la tapa puede suspenderlo igual. En un servidor no hace falta.
+
 ## Análisis de la campaña (paso A6)
 
 Figuras (PDF vectorial para LaTeX y PNG), tablas LaTeX/CSV y estadística de las corridas

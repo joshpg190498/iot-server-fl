@@ -129,3 +129,44 @@ def test_suspended_host_invalidates_the_run(tmp_path, monkeypatch):
     status = campaign.Runner(cfg, "x").run_job(conn, campaign.Job("main", "fedavg", 1, {}), 1)
     assert status == "invalid"
     assert executed and "servidor suspendido" in executed[0][1][0]
+
+
+def test_suspension_does_not_use_an_attempt(tmp_path, monkeypatch):
+    """A run lost to a host suspension is given back: the job can still be tried."""
+    monkeypatch.setattr(campaign, "ROOT", tmp_path)
+    cfg = {"name": "t", "devices": ["NODE001"], "blocks": [], "runner": {"max_attempts": 3}}
+    runner = campaign.Runner(cfg, "x")
+    job = campaign.Job("main", "fedavg", 1, {})
+    for _ in range(3):
+        runner.add_attempt(job)
+    runs = [{"STATUS": "invalid", "NOTES": "campaign: servidor suspendido ~331 min durante la corrida"},
+            {"STATUS": "invalid", "NOTES": "nodo VPNNODE001 falló"},
+            {"STATUS": "invalid", "NOTES": "campaign: servidor suspendido ~2 min durante la corrida"}]
+    monkeypatch.setattr(campaign, "runs_of", lambda conn, name, j: runs)
+    assert runner.tries(None, job) == (1, 2)
+    assert runner.can_try(None, job)
+    # but not forever
+    runs += [{"STATUS": "invalid", "NOTES": "campaign: servidor suspendido ~5 min"}] * 3
+    assert not runner.can_try(None, job)
+
+
+def test_keep_awake_follows_the_campaign(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("keep_awake", Path(__file__).parents[1] / "scripts" / "keep_awake.py")
+    ka = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ka)
+    (tmp_path / "experiments").mkdir()
+    (tmp_path / "experiments" / "campaign.yaml").write_text("name: demo-1\ndevices: []\n")
+    assert ka.campaign_name(tmp_path / "experiments" / "campaign.yaml") == "demo-1"
+    folder = tmp_path / "results" / "demo-1"
+    folder.mkdir(parents=True)
+    pid = folder / "runner.pid"
+    pid.write_text("1")
+    monkeypatch.setattr(ka, "ROOT", tmp_path)
+    monkeypatch.setattr(ka, "CHECK_S", 0.05)
+    monkeypatch.setattr(ka, "GONE_GRACE_S", 0.1)
+    held = []
+    monkeypatch.setattr(ka.Awake, "hold", lambda self: held.append(1) or (pid.unlink() if len(held) == 3 else None))
+    monkeypatch.setattr(ka.Awake, "release", lambda self: held.append("released"))
+    assert ka.main([]) == 0
+    assert held[-1] == "released" and held.count(1) >= 3
